@@ -534,7 +534,7 @@ class GraspRealRunner:
             self.pending_relative_rotation_rad = None
             angle_deg = float(np.rad2deg(angle_rad))
             try:
-                accepted = self.controller.prepare_relative_rotation(angle_rad, now)
+                accepted = self.controller.prepare_relative_rotation(angle_rad, now, ellipse=True)
             except ValueError as exc:
                 self.node.get_logger().warn(
                     f"Relative rotation target rejected: {exc}"
@@ -941,6 +941,7 @@ class GraspRealRunner:
         finally:
             print("[STOP] zero effort")
             zero_effort(self.pub)
+            self.controller.close()
             self._record_rotation_phase(stop=True)
 
     def _record_rotation_phase(self, previous_pd_target=None, qdot=None, stop=False):

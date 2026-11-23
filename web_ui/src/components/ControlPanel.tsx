@@ -1,6 +1,8 @@
 import { useState } from "react";
 
 import { rotateVectorToWorld } from "../ros/frames";
+import { pcaSectionFromDebug } from "../ros/pcaGeometry";
+import { decodeFingerIds } from "../ros/types";
 import type { GraspDebugMessage, HandSide, Point3, RotationMatrix3 } from "../ros/types";
 
 const GRASP_OPTIONS = [
@@ -118,7 +120,6 @@ interface ControlPanelProps {
   onRotationMatrix: (value: number[]) => boolean;
   onRelativeTranslation: (deltaWorldMeters: Point3) => boolean;
   onRelativeRotation: (degrees: number) => boolean;
-  onJointRotationTest: () => boolean;
   onContinuousRotation: (enable: boolean) => boolean;
   onBlindDirectionToggle: () => boolean;
   handToWorldRotation: RotationMatrix3;
@@ -137,7 +138,6 @@ export function ControlPanel({
   onRotationMatrix,
   onRelativeTranslation,
   onRelativeRotation,
-  onJointRotationTest,
   onContinuousRotation,
   onBlindDirectionToggle,
   handToWorldRotation,
@@ -170,7 +170,14 @@ export function ControlPanel({
     && !continuousRotationActive
   );
   const taskSpaceSectionActive = manipulationSectionActive;
-  const rotationSectionActive = manipulationSectionActive;
+  const rotationEllipse = pcaSectionFromDebug(debug);
+  const rotationFingers = decodeFingerIds(debug?.active_finger_ids ?? []);
+  const rotationPair = rotationFingers.includes(3) ? "thumb→middle" : "thumb→index";
+  const rotationSectionActive = manipulationSectionActive
+    && rotationFingers.length >= 2 && rotationFingers.length <= 5
+    && new Set(rotationFingers).size === rotationFingers.length
+    && rotationFingers.includes(1) && (rotationFingers.includes(3) || rotationFingers.includes(2))
+    && (rotationFingers.length !== 5 || rotationEllipse !== null);
   const matrixAllowed = ready && !teaching && debug?.controller_state === "NORMAL_POSE";
   const parsedAlpha = Number(alphaInput);
   const parsedTranslationMm = Number(translationMmInput);
@@ -184,11 +191,12 @@ export function ControlPanel({
   const rotationDegreesValid = (
     rotationDegreesInput.trim() !== ""
     && Number.isFinite(parsedRotationDegrees)
+    && Math.abs(parsedRotationDegrees) <= 45
   );
   const rotationCommandEnabled = rotationSectionActive
     && rotationDegreesValid
+    && debug?.relative_rotation_phase !== "rotating"
     && parsedRotationDegrees !== 0;
-  const rotationTestEnabled = handSide === "right" && rotationSectionActive;
   const continuousRotationAvailable = (
     handSide === "right"
     && ready
@@ -296,11 +304,11 @@ export function ControlPanel({
 
   const prepareRelativeRotation = () => {
     if (!rotationSectionActive) {
-      onNotice("Relative rotation은 활성 grasp type 1~5에서만 요청할 수 있습니다.", "error");
+      onNotice("회전에는 엄지와 검지 또는 중지를 사용하는 유효한 2F~5F 파지가 필요합니다.", "error");
       return;
     }
     if (!rotationDegreesValid || parsedRotationDegrees === 0) {
-      onNotice("Relative angle은 0이 아닌 유한한 값이어야 합니다.", "error");
+      onNotice("회전 각도는 ±45° 이내의 0이 아닌 값이어야 합니다.", "error");
       return;
     }
     report(
@@ -431,7 +439,7 @@ export function ControlPanel({
         <div className="control-section">
           <div className="control-section-title">
             <div><span>04</span><strong>Translation</strong></div>
-            <small>2F-I · 2F-M · 3F · 4F · 5F only</small>
+            <small>5F · ellipse center / UV normal</small>
           </div>
           <div
             className={`rotation-slot task-space-slot ${taskSpaceSectionActive ? "active" : "locked"}`}
@@ -562,6 +570,8 @@ export function ControlPanel({
                     className="number-input"
                     type="number"
                     step="1"
+                    min="-45"
+                    max="45"
                     inputMode="decimal"
                     value={rotationDegreesInput}
                     disabled={!rotationSectionActive}
@@ -581,7 +591,7 @@ export function ControlPanel({
               </div>
             </div>
             <p className="rotation-sign-hint">
-              Positive (+): CCW · Negative (−): CW · palm-normal axis (link_base −X)
+              ±45° · Right-hand rule about the UV normal facing hand +X · ellipse center pivot
             </p>
             <div className={`rotation-debug-grid ${rotationPhase !== "idle" ? "ready" : "idle"}`}>
               <div>
@@ -589,11 +599,11 @@ export function ControlPanel({
                 <strong>{rotationPhase !== "idle" ? `${rotationTargetDegrees.toFixed(2)}°` : "—"}</strong>
               </div>
               <div>
-                <span>Estimated</span>
+                <span>손끝 추정각</span>
                 <strong>{rotationPhase !== "idle" ? `${rotationCurrentDegrees.toFixed(2)}°` : "—"}</strong>
               </div>
               <div>
-                <span>Remaining</span>
+                <span>손끝 기준 남은 각도</span>
                 <strong>{rotationPhase !== "idle" ? `${rotationErrorDegrees.toFixed(2)}°` : "—"}</strong>
               </div>
               <div>
@@ -606,27 +616,17 @@ export function ControlPanel({
             <div className="rotation-action-row">
               <p className="rotation-stage-note">
                 {rotationPhase === "rotating"
-                  ? "ROTATING · tangential force and centroid hold are active."
+                  ? `ROTATING · ${rotationPair} UV angle feedback + tangential force on active fingers.`
                   : rotationPhase === "rotation_reached"
-                    ? "REACHED · target contact angle is being held."
+                    ? "REACHED · 손끝 기준 허용오차 이내(기본 ±1°) · 회전력 제거"
                     : rotationPhase === "rotation_timeout"
                       ? "TIMEOUT · rotation force was removed. Check contact slip and retry."
                       : rotationPhase === "rotation_error"
                         ? "ERROR · rotation force was removed because the contact geometry is invalid."
                         : rotationPhase === "force_balance_error"
                           ? "FORCE BALANCE ERROR · select the grasp type again before rotating."
-                        : "Closed-loop estimate uses fingertip contacts, not an object-angle sensor."}
+                        : `Feedback uses ${rotationPair} in the start UV plane. Middle is preferred; index is used if middle is inactive.`}
               </p>
-              <button
-                className="secondary-wide rotation-test-button"
-                disabled={!rotationTestEnabled}
-                onClick={() => report(
-                  onJointRotationTest(),
-                  "4F joint rotation test 요청을 전송했습니다.",
-                )}
-              >
-                TEST
-              </button>
               <button
                 className="apply-button rotation-prepare-button"
                 disabled={!rotationCommandEnabled}

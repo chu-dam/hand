@@ -216,7 +216,6 @@ export function App() {
           onRotationMatrix={ros.setRotationMatrix}
           onRelativeTranslation={ros.setRelativeTranslationWorld}
           onRelativeRotation={ros.setRelativeRotationDegrees}
-          onJointRotationTest={ros.startJointRotationTest}
           onContinuousRotation={ros.setContinuousRotation}
           onBlindDirectionToggle={ros.toggleBlindDirection}
           handToWorldRotation={ros.handToWorldRotation}

@@ -14,6 +14,7 @@ import {
   type RotationMatrix3,
 } from "../ros/types";
 import { DEMO_ROTATION_MATRIX, IDENTITY_ROTATION_MATRIX } from "../ros/frames";
+import { pcaSectionFromDebug } from "../ros/pcaGeometry";
 
 const EXPECTED_JOINTS = new Set(
   Array.from({ length: 5 }, (_, fingerIndex) =>
@@ -66,7 +67,7 @@ interface DebugOverlay {
   forces: THREE.ArrowHelper[];
   geometricCentroid: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>;
   virtualCentroid: THREE.Mesh<THREE.OctahedronGeometry, THREE.MeshBasicMaterial>;
-  estimatedSphere: THREE.Mesh<THREE.SphereGeometry, THREE.MeshPhongMaterial>;
+  estimatedSection: THREE.LineLoop;
   estimatedCenter: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>;
 }
 
@@ -144,17 +145,14 @@ function createDebugOverlay(): DebugOverlay {
   virtualCentroid.visible = false;
   group.add(virtualCentroid);
 
-  const estimatedSphere = new THREE.Mesh(
-    new THREE.SphereGeometry(1, 40, 28),
-    new THREE.MeshPhongMaterial({
-      color: 0x7c3aed,
-      side: THREE.DoubleSide,
-    }),
+  const estimatedSection = new THREE.LineLoop(
+    new THREE.BufferGeometry().setFromPoints(Array.from({ length: 96 }, () => new THREE.Vector3())),
+    new THREE.LineBasicMaterial({ color: 0x7c3aed, depthTest: false }),
   );
-  estimatedSphere.name = "debug-estimated-sphere";
-  estimatedSphere.visible = false;
-  estimatedSphere.renderOrder = 4;
-  group.add(estimatedSphere);
+  estimatedSection.name = "debug-pca-uv-section";
+  estimatedSection.visible = false;
+  estimatedSection.renderOrder = 4;
+  group.add(estimatedSection);
   const estimatedCenter = new THREE.Mesh(
     new THREE.SphereGeometry(0.004, 20, 14),
     new THREE.MeshBasicMaterial({ color: 0x7c3aed, depthTest: false }),
@@ -168,7 +166,7 @@ function createDebugOverlay(): DebugOverlay {
     forces,
     geometricCentroid,
     virtualCentroid,
-    estimatedSphere,
+    estimatedSection,
     estimatedCenter,
   };
 }
@@ -247,7 +245,7 @@ function addOverlayToFrame(frame: THREE.Group, overlay: DebugOverlay) {
   frame.add(
     overlay.geometricCentroid,
     overlay.virtualCentroid,
-    overlay.estimatedSphere,
+    overlay.estimatedSection,
     overlay.estimatedCenter,
   );
 }
@@ -258,7 +256,7 @@ function updateDebugOverlay(
   forceScaleMillimeters: number,
   worldOrientationAvailable: boolean,
   presentationMode = false,
-): THREE.Vector3 | null {
+): void {
   const frameMatches = debug?.header.frame_id === "link_base";
   const showWorldOverlay = frameMatches && worldOrientationAvailable;
 
@@ -306,19 +304,24 @@ function updateDebugOverlay(
     overlay.virtualCentroid.position.set(virtualPoint.x, virtualPoint.y, virtualPoint.z);
   }
 
-  const sphereRadius = debug?.sphere_radius_m ?? 0;
-  const sphereCenter = debug?.sphere_center;
-  const showEstimatedSphere = showWorldOverlay
-    && Number.isFinite(sphereRadius)
-    && sphereRadius > 0
-    && isFinitePoint(sphereCenter);
-  overlay.estimatedSphere.visible = showEstimatedSphere;
-  overlay.estimatedCenter.visible = showEstimatedSphere && !presentationMode;
-  if (!showEstimatedSphere || !sphereCenter) return null;
-  overlay.estimatedSphere.position.set(sphereCenter.x, sphereCenter.y, sphereCenter.z);
-  overlay.estimatedSphere.scale.setScalar(sphereRadius);
-  overlay.estimatedCenter.position.copy(overlay.estimatedSphere.position);
-  return new THREE.Vector3(sphereCenter.x, sphereCenter.y, sphereCenter.z);
+  const section = pcaSectionFromDebug(debug);
+  overlay.estimatedSection.visible = showWorldOverlay && section !== null;
+  overlay.estimatedCenter.visible = overlay.estimatedSection.visible && !presentationMode;
+  if (!section) return;
+  const positions = overlay.estimatedSection.geometry.getAttribute("position");
+  for (let i = 0; i < positions.count; i += 1) {
+    const t = 2 * Math.PI * i / positions.count;
+    const u = section.major * Math.cos(t), v = section.minor * Math.sin(t);
+    positions.setXYZ(
+      i,
+      section.center.x + section.axisU.x * u + section.axisV.x * v,
+      section.center.y + section.axisU.y * u + section.axisV.y * v,
+      section.center.z + section.axisU.z * u + section.axisV.z * v,
+    );
+  }
+  positions.needsUpdate = true;
+  overlay.estimatedSection.geometry.computeBoundingSphere();
+  overlay.estimatedCenter.position.set(section.center.x, section.center.y, section.center.z);
 }
 
 function disposeObject(root: THREE.Object3D) {
@@ -377,7 +380,6 @@ export function HandScene3D({
   const [lastFullscreenCommand, setLastFullscreenCommand] = useState<
     "pre-grasp" | "5f" | "rotation" | null
   >(null);
-  const [contactSphereCenter, setContactSphereCenter] = useState<Point3 | null>(null);
   const [viewer, setViewer] = useState<ViewerState>({
     status: "loading",
     detail: "Preparing the DG5F-S CAD model",
@@ -451,18 +453,17 @@ export function HandScene3D({
     latestForceScale.current = forceScale;
     const overlay = overlayRef.current;
     if (!overlay) return;
-    const center = updateDebugOverlay(
+    updateDebugOverlay(
       overlay,
       debug,
       forceScale,
       true,
       presentationModeRef.current,
     );
-    if (center) {
-      setContactSphereCenter(center);
-      if (debug?.sphere_center_valid) onSphereCenterHand(center);
-    } else {
-      setContactSphereCenter(null);
+    // Existing blind motion still consumes its sphere center; PCA is display-only.
+    if (debug?.header.frame_id === "link_base"
+      && debug.sphere_center_valid && isFinitePoint(debug.sphere_center)) {
+      onSphereCenterHand(debug.sphere_center);
     }
     renderRef.current();
   }, [debug, forceScale, onSphereCenterHand]);
@@ -781,12 +782,7 @@ export function HandScene3D({
 
   const frameMatches = !debug || debug.header.frame_id === "link_base";
   const live = viewer.status === "ready" && mappedJointCount === EXPECTED_JOINTS.size;
-  const sphereCenter = contactSphereCenter;
-  const sphereRadius = debug?.sphere_radius_m ?? 0;
-  const estimatedSphereDiameter = Number.isFinite(sphereRadius) && sphereRadius > 0
-    ? 2 * sphereRadius
-    : null;
-  const sphereTargetX = debug?.sphere_target_hand_x_m;
+  const section = pcaSectionFromDebug(debug);
   const continuousRotationActive = (
     (debug?.controller_phase?.startsWith("continuous_") === true
       || debug?.controller_phase?.startsWith("blind_") === true)
@@ -922,13 +918,15 @@ export function HandScene3D({
           ))}
         </div>
 
-        <div className={`sphere-position-overlay ${sphereCenter ? "live" : "waiting"}`}>
-          <span>SPHERE · WRIST</span>
-          <div><b>X</b><strong>{sphereCenter ? millimeters(sphereCenter.x) : "—"}</strong></div>
-          <div><b>X TARGET</b><strong>{Number.isFinite(sphereTargetX) ? millimeters(sphereTargetX!) : "—"}</strong></div>
-          <div><b>Y</b><strong>{sphereCenter ? millimeters(sphereCenter.y) : "—"}</strong></div>
-          <div><b>Z</b><strong>{sphereCenter ? millimeters(sphereCenter.z) : "—"}</strong></div>
-          <div className="sphere-diameter"><b>BALL DIAMETER</b><strong>{estimatedSphereDiameter ? millimeters(estimatedSphereDiameter) : "—"}</strong></div>
+        <div className={`pca-position-overlay ${section ? "live" : "waiting"}`}>
+          <span>PCA + CONTACT FIT · GRASP UV · 5F</span>
+          <div><b>CENTER X</b><strong>{section ? millimeters(section.center.x) : "—"}</strong></div>
+          <div><b>CENTER Y</b><strong>{section ? millimeters(section.center.y) : "—"}</strong></div>
+          <div><b>CENTER Z</b><strong>{section ? millimeters(section.center.z) : "—"}</strong></div>
+          <div><b>FITTED SPAN 2a / 2b</b><strong>{section ? `${millimeters(2 * section.major)} / ${millimeters(2 * section.minor)}` : "—"}</strong></div>
+          <div><b>MAJOR AXIS · HAND XYZ</b><strong>{section?.orientationValid ? [section.axisU.x, section.axisU.y, section.axisU.z].map((v) => v.toFixed(2)).join(", ") : "—"}</strong></div>
+          <div><b>CONTACT FIT RMS</b><strong>{section ? millimeters(section.fitRms) : "—"}</strong></div>
+          <span>{section ? "UV contact fit · tip Ø10 mm · approximate dimensions" : "Waiting for a valid 5F contact fit"}</span>
         </div>
 
         {presentationMode && (

@@ -323,6 +323,7 @@ class GraspSim:
         atexit.register(self.shutdown_ros)
 
     def shutdown_ros(self):
+        self.controller.close()
         if self.ros_executor is not None:
             self.ros_executor.shutdown()
         if self.ros_node is not None:
@@ -374,6 +375,7 @@ class GraspSim:
                 accepted = self.controller.prepare_relative_rotation(
                     relative_rotation_rad,
                     now,
+                    ellipse=True,
                 )
             except ValueError as exc:
                 print(f"[COMMAND] relative_rotation rejected: {exc}")

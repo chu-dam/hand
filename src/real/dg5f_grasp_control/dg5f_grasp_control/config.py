@@ -161,6 +161,14 @@ class RuntimeConfig:
     relative_rotation_velocity_alpha: float = 0.20
     relative_rotation_timeout_sec: float = 1.0
 
+    # 2F..5F thumb-pair UV angle feedback; prefer middle, fall back to index.
+    ellipse_rotation_kp: float = 0.4
+    ellipse_rotation_kd: float = 0.05
+    ellipse_rotation_tolerance_deg: float = 1.0
+    ellipse_rotation_max_deg: float = 45.0
+    ellipse_rotation_fit_period_sec: float = 0.05
+    ellipse_rotation_observation_sec: float = 1.5
+
 
     rotation_palm_normal_x: float = -1.0
     rotation_palm_normal_y: float = 0.0

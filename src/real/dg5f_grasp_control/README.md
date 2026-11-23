@@ -107,6 +107,119 @@ at pre-grasp, and ENV does not use this avoidance path.
 
 ## Relative rotation command
 
+The web Rotation button and the real/simulation angle-topic adapters now use
+**2F..5F thumb-pair rotation**. The command is a signed relative angle, limited by
+`ellipse_rotation_max_deg` (default 45 degrees). A valid command-time rotation
+frame and a successful ordinary force-balance cycle are required. Both 2F-I
+(`grasp_type=1`, thumb/index) and 2F-M (`grasp_type=2`, thumb/middle) are supported,
+as are 3F, 4F and 5F (`grasp_type=3..5`).
+
+For 5F, command-time FK fingertip centers are fitted to an ellipse in their
+PCA/SVD UV plane using 5 mm fingertip normal offsets, exactly as before. For
+3F/4F, the existing grasp geometric centroid and best-fit SVD contact plane are
+used; an underdetermined ellipse is not fitted to three/four points. For 2F,
+the grasp midpoint is the center and the configured palm normal defines the
+plane, since two points cannot determine it. A zero projected pair vector or
+collinear 3F/4F contact constellation is rejected. The center `C0` and normal `n0`
+define the fixed rotation axis for this command. The normal faces hand +X;
+when perpendicular to +X, its largest component is made positive. A positive
+angle follows the right-hand rule about this normal (not the legacy -X axis).
+
+All active fingers, including the thumb, receive an added tangential force:
+
+```text
+e = theta_reference - theta_thumb_pair
+t_i = normalize(n0 × (Pi - C0))
+Fr_i = clip((Kp * e - Kd * omega_thumb_pair) / max(norm(Pi - C0), radius_min), ±force_limit) * t_i
+Ftotal_i = Fordinary_grasp_i + Fr_i
+tau = existing limited Jacobian-transpose force mapping
+```
+
+`ellipse_rotation_kp` defaults to 0.4 (N·m per radian per finger), giving about
+0.87 N per finger at a 5-degree error and 40 mm contact radius before clipping
+when angular velocity is zero.
+`ellipse_rotation_kd` defaults to 0.05 (N·m·s per radian per finger).
+It opposes the measured thumb-pair vector angular velocity, including during reference
+motion; setting it to zero restores P-only forces. Angular velocity is the
+unfiltered finite difference between pair-angle sample timestamps. D gain
+must be finite and nonnegative. Reference ramp and reached logic are unchanged;
+on reaching the angle tolerance both P and D rotation forces are removed.
+
+The former 80%-speed-drop stop has been removed. Normal completion now depends
+only on absolute fingertip angle error entering the configured tolerance
+(default ±1 degree), regardless of speed or reference-ramp progress. Both P and
+D rotation forces are removed immediately and do not resume for that command.
+Ordinary grasp force stays active. Commands already within 1 degree can finish
+without moving. Timeout and invalid-feedback shutdown remain fallbacks.
+
+The ordinary
+grasp, collision handling, gravity/friction compensation and torque limits
+remain active. There is no additional ellipse-center position hold. The
+existing reference ramp, rotation timeout (1 second), force and radius limits
+are reused; hardware gain YAML files can override the ramp.
+
+The controller samples the **thumb->middle FK vector** in the command-time UV
+plane at `ellipse_rotation_fit_period_sec` (default 0.05 s; parameter name kept
+for compatibility). Sampling uses the existing worker; no UI feedback is needed.
+Only the command-start frame defines the center/plane; there is no new
+ellipse fit or center estimate in the angle-observation path. Finger 1 is thumb,
+finger 2 is index and finger 3 is middle. The angle estimator uses middle when
+present in the supplied active IDs, otherwise index; thumb is always required.
+It accepts noncontiguous/reordered active ID lists. Thumb->index fallback is
+used in actual 2F-I rotation, while 2F-M/3F/4F/5F prefer thumb->middle. Worker
+snapshots and force outputs contain only command-time active finger IDs;
+changing the grasp cancels rotation. The angle is computed from normalized projected vectors:
+
+```text
+partner = middle if active else index
+d0 = UV_start.T * (Ppartner_start - Pthumb_start)
+d  = UV_start.T * (Ppartner_current - Pthumb_current)
+theta_thumb_pair = atan2(cross2(normalize(d0), normalize(d)), dot(normalize(d0), normalize(d)))
+```
+
+This directed vector has a 360-degree period, independent of ellipse anisotropy,
+other-finger movement and changes in thumb-pair separation. Common translation
+cancels without estimating a new center. No minimum separation or separation-change
+gate is applied; a projected norm <=1e-12 m is rejected as numerically zero.
+The old five-contact rigid-rotation RMS check is removed. The UV plane remains
+fixed, even if the current fingertip constellation tilts. The tangential force
+direction, command-time pivot/normal and signed command convention remain
+unchanged. Reached means absolute target-minus-estimated angle error is within
+`ellipse_rotation_tolerance_deg` (default 1 degree, with no target-relative cap
+or dwell requirement); added rotation force is
+then zero and is not re-enabled by subsequent observation updates.
+
+`ellipse_rotation_observation_sec` defaults to 1.5 seconds **from command start**.
+After reached, timeout or error, valid angle samples continue
+updating the displayed fingertip estimate and remaining angle within that window.
+Observation does not change the stopped phase, reapply force or extend the force
+timeout. Invalid samples leave the last valid estimate unchanged. Once the
+window expires, pending observation work is discarded and the last values remain.
+If an existing force timeout is longer than 1.5 seconds, an actively rotating
+command still receives its required feedback until its ordinary stop condition;
+the observation window only governs updates after force removal. Release, pose
+or grasp changes clear the reference and end observation immediately.
+The UI labels are `손끝 추정각` and `손끝 기준 남은 각도`, not object-angle readings.
+
+A zero/invalid projected pair vector, >30-degree intersample jump, missing fingers,
+invalid gains, stale feedback (>max(0.15 s, three fit periods)) or timeout
+removes added rotation force. Release/pose/grasp changes cancel the command.
+Failed command validation leaves the previous command untouched. The web UI
+removes the old TEST button and permits Rotate for active 2F..5F grasps with
+thumb and index/middle; the controller validates the rotation frame again.
+Ellipse visualization remains 5F-only; no 2F/3F/4F object contour is inferred.
+
+This is a **thumb-pair FK vector angle**, not independently measured object rotation.
+Rolling/slip, changed contact distribution or nonplanar motion can affect it.
+Commission with a small signed angle; gain/timing are not hardware-validated.
+SciPy is required (`python3-scipy` ROS dependency).
+
+### Legacy direct controller path
+
+The following describes `prepare_relative_rotation(..., ellipse=False)`, kept
+for existing direct callers and tests. The real/simulation angle-topic adapters
+explicitly select `ellipse=True`.
+
 `/dg5f_grasp_control/relative_rotation_deg_cmd` contains a signed angle in
 degrees relative to the current fingertip contact constellation. For regular
 `grasp_type=1~5`, command time captures the thumb pivot `Pt,0` and every
@@ -121,7 +234,7 @@ the smooth reference-ramp velocity.
 The ordinary grasp force remains active, so `Fi=Fg,i+Fr,i` and
 `tau_i=Ji.T Fi`. All target coordinates and `rho_i` remain based on the
 command-time geometry. Positive commands follow the right-hand rule about
-`link_base -X`; the default command limit is +/-10 degrees.
+`link_base -X`.
 
 The phase is `rotating`, `rotation_reached`, `rotation_timeout`, or
 `rotation_error`. Once every driven fingertip is within the configured

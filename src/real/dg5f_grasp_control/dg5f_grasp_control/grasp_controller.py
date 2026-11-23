@@ -1,4 +1,5 @@
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, List, Optional
 
@@ -33,6 +34,7 @@ from dg5f_grasp_control.poses import (
     get_pose_type_targets,
 )
 from dg5f_grasp_control.sphere_estimation import SphereEstimator
+from dg5f_grasp_control.ellipse_estimation import fit_ellipse_section, estimate_thumb_pair_rotation, grasp_rotation_frame
 
 FINGER_SWITCH_VIA_THREE_DELAY = 0.5
 # Offset from the old FK reference point to the old tip interior reference,
@@ -342,6 +344,11 @@ class GraspController:
         self.relative_rotation_axis = np.zeros(3, dtype=np.float64)
         self.relative_rotation_last_wrapped_angle = None
         self.relative_rotation_reference_progress = 0.0
+        self.rotation_ellipse = None
+        self.rotation_ellipse_updated_at = None
+        self.ellipse_fit_executor = None
+        self.ellipse_fit_future = None
+        self.ellipse_fit_requested_at = None
         self.continuous_rotation_active = False
         self.continuous_rotation_phase = "idle"
         self.continuous_rotation_phase_started_at = None
@@ -452,6 +459,18 @@ class GraspController:
         self.relative_rotation_axis[:] = 0.0
         self.relative_rotation_last_wrapped_angle = None
         self.relative_rotation_reference_progress = 0.0
+        self.rotation_ellipse = None
+        self.rotation_ellipse_updated_at = None
+        if self.ellipse_fit_future is not None:
+            self.ellipse_fit_future.cancel()
+        self.ellipse_fit_future = None
+        self.ellipse_fit_requested_at = None
+
+    def close(self):
+        self.cancel_relative_rotation()
+        if self.ellipse_fit_executor is not None:
+            self.ellipse_fit_executor.shutdown(wait=False, cancel_futures=True)
+            self.ellipse_fit_executor = None
 
     def set_tactile_contacts(self, contacts) -> None:
         values = np.asarray(contacts, dtype=np.float64)
@@ -1673,6 +1692,7 @@ class GraspController:
         now: float,
         *,
         internal: bool = False,
+        ellipse: bool = False,
     ) -> bool:
         """Start closed-loop rotation relative to the contact configuration."""
 
@@ -1743,11 +1763,36 @@ class GraspController:
             raise ValueError("rotation palm-normal axis must be finite and non-zero")
         axis /= axis_norm
 
+        section = None
+        if ellipse:
+            if not 2 <= len(start_fingertips) <= 5:
+                return False
+            maximum = float(self.cfg.ellipse_rotation_max_deg)
+            if not np.isfinite(maximum) or not 0 < maximum < 90 or abs(np.degrees(angle_rad)) > maximum:
+                raise ValueError("ellipse rotation exceeds the configured angle limit")
+            finger_ids = sorted(start_fingertips)
+            points = np.array([start_fingertips[i] for i in finger_ids])
+            section = (fit_ellipse_section(points) if len(points) == 5 else
+                       grasp_rotation_frame(points, self.last_regular_policy_result.cg, axis))
+            if section is None:
+                self._log("[ELLIPSE_ROTATION] rejected: invalid rotation center/plane")
+                return False
+            if estimate_thumb_pair_rotation(points, points, section, finger_ids) is None:
+                self._log("[ELLIPSE_ROTATION] rejected: zero thumb-pair UV vector")
+                return False
+            axis = section.normal
+
         self.joint_rotation_test_active = False
         self.cancel_relative_translation()
         self.cancel_relative_rotation()
         self.relative_rotation_target_rad = angle_rad
         self.relative_rotation_pivot = start_fingertips[1].copy()
+        if section is not None:
+            self.rotation_ellipse = section
+            self.rotation_ellipse_updated_at = now
+            if self.ellipse_fit_executor is None:
+                self.ellipse_fit_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rotation-angle")
+            self.relative_rotation_pivot = section.center.copy()
         self.relative_rotation_start_fingertips = start_fingertips
         self.relative_rotation_current_rad = 0.0
         self.relative_rotation_error_rad = angle_rad
@@ -1947,6 +1992,101 @@ class GraspController:
             raise ValueError("no usable contact radius for angle estimation")
         return float(np.arctan2(weighted_sine, weighted_cosine))
 
+    def _update_ellipse_rotation_observation(self, tip_positions, now):
+        """Update angle only: True=new sample, False=waiting, None=invalid."""
+        period = float(self.cfg.ellipse_rotation_fit_period_sec)
+        if (set(tip_positions) != set(self.relative_rotation_start_fingertips)
+                or any(np.shape(p) != (3,) or not np.all(np.isfinite(p)) for p in tip_positions.values())
+                or not np.all(np.isfinite([now, period])) or period <= 0):
+            return None
+        updated = False
+        if self.ellipse_fit_future is not None and self.ellipse_fit_future.done():
+            try:
+                current = self.ellipse_fit_future.result()
+            except Exception as exc:
+                self._log(f"[ELLIPSE_ROTATION] angle observation failed: {exc}")
+                current = None
+            self.ellipse_fit_future = None
+            if current is None or not np.isfinite(current):
+                return None
+            wrapped = current
+            step = self._wrap_angle(wrapped - self.relative_rotation_last_wrapped_angle)
+            dt = self.ellipse_fit_requested_at - self.rotation_ellipse_updated_at
+            if abs(step) > np.deg2rad(30) or not np.isfinite(dt) or dt <= 0:
+                return None
+            self.relative_rotation_angular_velocity = step / dt
+            self.relative_rotation_current_rad += step
+            self.relative_rotation_last_wrapped_angle = wrapped
+            self.rotation_ellipse_updated_at = self.ellipse_fit_requested_at
+            self.relative_rotation_error_rad = self.relative_rotation_target_rad - self.relative_rotation_current_rad
+            updated = True
+        if now - self.rotation_ellipse_updated_at > max(0.15, 3 * period):
+            return None
+        if self.ellipse_fit_future is None and now - self.rotation_ellipse_updated_at >= period:
+            self.ellipse_fit_requested_at = now
+            finger_ids = sorted(self.relative_rotation_start_fingertips)
+            self.ellipse_fit_future = self.ellipse_fit_executor.submit(
+                estimate_thumb_pair_rotation,
+                np.array([self.relative_rotation_start_fingertips[i] for i in finger_ids]),
+                np.array([tip_positions[i] for i in finger_ids]), self.rotation_ellipse, finger_ids,
+            )
+        return updated
+
+    def _calc_ellipse_rotation_forces(self, tip_positions, now):
+        forces = self._zero_translation_forces(tip_positions)
+        self.relative_rotation_command_moment = 0.0
+        gain = float(self.cfg.ellipse_rotation_kp)
+        damping = float(self.cfg.ellipse_rotation_kd)
+        tolerance = np.deg2rad(float(self.cfg.ellipse_rotation_tolerance_deg))
+        period = float(self.cfg.ellipse_rotation_fit_period_sec)
+        timeout = float(self.cfg.relative_rotation_timeout_sec)
+        ramp = float(self.cfg.relative_rotation_reference_ramp_sec)
+        limit = float(self.cfg.relative_rotation_force_limit)
+        radius_min = float(self.cfg.relative_rotation_radius_min)
+        elapsed = float(now) - self.relative_rotation_started_at
+        if (set(tip_positions) != set(self.relative_rotation_start_fingertips)
+                or any(np.shape(p) != (3,) or not np.all(np.isfinite(p)) for p in tip_positions.values())
+                or not np.all(np.isfinite([now, gain, damping, self.relative_rotation_angular_velocity,
+                                           tolerance, period, timeout, ramp, limit, radius_min]))
+                or min(gain, tolerance, period, timeout, limit, radius_min) <= 0
+                or damping < 0 or ramp < 0 or elapsed < 0):
+            self.relative_rotation_phase = "rotation_error"
+            return forces
+        if elapsed >= timeout:
+            self.relative_rotation_phase = "rotation_timeout"
+            return forces
+        updated = self._update_ellipse_rotation_observation(tip_positions, now)
+        if updated is None:
+            self.relative_rotation_phase = "rotation_error"
+            return forces
+        self.relative_rotation_error_rad = self.relative_rotation_target_rad - self.relative_rotation_current_rad
+        progress = 1.0 if ramp == 0 else float(np.clip(elapsed / ramp, 0, 1))
+        progress = progress * progress * (3 - 2 * progress)
+        self.relative_rotation_reference_progress = progress
+        if abs(self.relative_rotation_error_rad) <= tolerance:
+            self.relative_rotation_phase = "rotation_reached"
+            return forces
+        self.relative_rotation_phase = "rotating"
+        error = progress * self.relative_rotation_target_rad - self.relative_rotation_current_rad
+        axis, center = self.relative_rotation_axis, self.relative_rotation_pivot
+        for finger, position in tip_positions.items():
+            radius = np.asarray(position) - center
+            tangent = np.cross(axis, radius)
+            tangent_length = float(np.linalg.norm(tangent))
+            if tangent_length <= 1e-6:
+                self.relative_rotation_phase = "rotation_error"
+                return self._zero_translation_forces(tip_positions)
+            magnitude = np.clip(
+                (gain * error - damping * self.relative_rotation_angular_velocity)
+                / max(float(np.linalg.norm(radius)), radius_min), -limit, limit,
+            )
+            forces[finger] = magnitude * tangent / tangent_length
+        self.relative_rotation_command_moment = sum(
+            float(np.dot(np.cross(np.asarray(tip_positions[i]) - center, force), axis))
+            for i, force in forces.items()
+        )
+        return forces
+
     def _calc_relative_rotation_forces(
         self,
         tip_positions: Dict[int, np.ndarray],
@@ -1957,6 +2097,18 @@ class GraspController:
 
         rotation_forces = self._zero_translation_forces(tip_positions)
         self.relative_rotation_command_moment = 0.0
+        if self.rotation_ellipse is not None:
+            if self.relative_rotation_phase == "rotating":
+                return self._calc_ellipse_rotation_forces(tip_positions, now)
+            window = float(self.cfg.ellipse_rotation_observation_sec)
+            elapsed = float(now) - self.relative_rotation_started_at
+            if (self.relative_rotation_phase in {"rotation_reached", "rotation_stopped", "rotation_timeout", "rotation_error"}
+                    and np.isfinite(window) and 0 <= elapsed < window):
+                self._update_ellipse_rotation_observation(tip_positions, now)
+            elif self.ellipse_fit_future is not None:
+                self.ellipse_fit_future.cancel()
+                self.ellipse_fit_future = None
+            return rotation_forces
         active_phases = {"rotating", "rotation_reached"}
         if self.relative_rotation_phase not in active_phases:
             return rotation_forces
@@ -3934,7 +4086,9 @@ class GraspController:
                         self.hand_q,
                         total_forces,
                     )
-                    if self.relative_rotation_phase == "rotating":
+                    if self.rotation_ellipse is not None:
+                        relative_rotation_control_mode = "ellipse_tangential_jacobian_transpose"
+                    elif self.relative_rotation_phase == "rotating":
                         relative_rotation_control_mode = (
                             "cartesian_thumb_pivot_jacobian_transpose"
                         )

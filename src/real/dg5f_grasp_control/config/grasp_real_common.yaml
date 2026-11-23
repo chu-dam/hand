@@ -74,7 +74,7 @@ grasp_real:
     inactive_collision_pd_limit: 0.25
     inactive_collision_joint_limit_margin_rad: 0.03
 
-    # Closed-loop relative rotation for regular grasp types 1..5. Positive is
+    # Legacy direct/internal rotation for regular grasp types 1..5. Positive is
     # right-hand-rule rotation about the palm normal (link_base -X).
     # Fixed command-time fingertip targets use a normalized Cartesian position
     # force. Explicit D is disabled by default; the real mechanism supplies
@@ -94,6 +94,14 @@ grasp_real:
     relative_rotation_radius_min: 0.015
     relative_rotation_velocity_alpha: 0.20
     relative_rotation_timeout_sec: 1.0
+
+    # Rotation button: 2F..5F thumb-pair UV angle; middle preferred, otherwise index.
+    ellipse_rotation_kp: 0.4
+    ellipse_rotation_kd: 0.05
+    ellipse_rotation_tolerance_deg: 1.0
+    ellipse_rotation_max_deg: 45.0
+    ellipse_rotation_fit_period_sec: 0.05
+    ellipse_rotation_observation_sec: 1.5
 
     rotation_palm_normal_x: -1.0
     rotation_palm_normal_y: 0.0
