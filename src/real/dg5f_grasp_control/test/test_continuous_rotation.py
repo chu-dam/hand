@@ -582,11 +582,11 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
                     target[0],
                     (
                         measured[indices[0]] - np.deg2rad(
-                            11.4 if finger == 4 else 19.0
+                            11.4 if finger == 4 else 14.25 if finger == 3 else 19.0
                         )
                         if direction > 0
                         else measured[indices[0]] + np.deg2rad(
-                            13.3 if finger == 2 else 19.0
+                            13.3 if finger == 2 else 14.25 if finger == 3 else 19.0
                         )
                     ),
                 )
@@ -616,7 +616,11 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
                 self.assertAlmostEqual(
                     target[0],
                     measured[indices[0]] - np.deg2rad(
-                        0.6 * expected_deg if finger == 4 else expected_deg
+                        0.6 * expected_deg
+                        if finger == 4
+                        else 0.75 * expected_deg
+                        if finger == 3
+                        else expected_deg
                     ),
                 )
 

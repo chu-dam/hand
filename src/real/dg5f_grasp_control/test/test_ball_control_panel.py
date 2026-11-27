@@ -24,6 +24,7 @@ class BallControlPanelTest(unittest.TestCase):
         self.panel = object.__new__(BallControlPanel)
         self.panel.pose_pub = FakePublisher()
         self.panel.rotation_pub = FakePublisher()
+        self.panel.direction_pub = FakePublisher()
         self.panel.grasp_pub = FakePublisher()
         self.panel.status_var = FakeStatus()
 
@@ -32,6 +33,7 @@ class BallControlPanelTest(unittest.TestCase):
         self.panel.five_finger_grasp()
         self.panel.pre_rotation()
         self.panel.continuous_rotation()
+        self.panel.reverse_direction()
 
         self.assertEqual(
             [message.data for message in self.panel.pose_pub.messages],
@@ -44,6 +46,10 @@ class BallControlPanelTest(unittest.TestCase):
         self.assertEqual(
             [message.data for message in self.panel.grasp_pub.messages],
             [5],
+        )
+        self.assertEqual(
+            [message.data for message in self.panel.direction_pub.messages],
+            [1],
         )
 
     def test_release_publishes_emergency_command(self):

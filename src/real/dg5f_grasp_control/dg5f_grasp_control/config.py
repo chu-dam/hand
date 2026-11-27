@@ -57,6 +57,7 @@ class RuntimeConfig:
     blind_forward_middle_j3_release_deg: float = 5.0
     blind_pinky_release_deg: float = 8.0
     blind_finger_j1_release_deg: float = 19.0
+    blind_middle_j1_release_scale: float = 0.75
     blind_thumb_j1_target_rad: float = 0.1168
     blind_thumb_j2_target_rad: float = -1.6596
     blind_thumb_j3_target_rad: float = -0.1108

@@ -8,6 +8,7 @@ from std_msgs.msg import Bool, Int32
 
 POSE_TOPIC = "/dg5f_grasp_control/right/pose_type"
 CONTINUOUS_ROTATION_TOPIC = "/dg5f_grasp_control/right/continuous_rotation_cmd"
+ROTATION_DIRECTION_TOPIC = "/dg5f_grasp_control/right/blind_direction_toggle"
 GRASP_TOPIC = "/dg5f_grasp_control/right/grasp_type"
 
 
@@ -22,10 +23,13 @@ class BallControlPanel:
         self.rotation_pub = node.create_publisher(
             Bool, CONTINUOUS_ROTATION_TOPIC, 10
         )
+        self.direction_pub = node.create_publisher(
+            Int32, ROTATION_DIRECTION_TOPIC, 10
+        )
         self.grasp_pub = node.create_publisher(Int32, GRASP_TOPIC, 10)
 
         root.title("DG5F-S Ball Control")
-        root.geometry("420x485")
+        root.geometry("420x550")
         root.resizable(False, False)
         root.configure(bg="#f4f6f8")
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -94,6 +98,16 @@ class BallControlPanel:
         )
         self.rotation_button.pack(pady=5)
 
+        self.reverse_button = tk.Button(
+            root,
+            text="REVERSE DIRECTION",
+            command=self.reverse_direction,
+            bg="#ddd2f2",
+            activebackground="#cbbce8",
+            **button_options,
+        )
+        self.reverse_button.pack(pady=5)
+
         self.release_button = tk.Button(
             root,
             text="RELEASE  (Esc)",
@@ -140,6 +154,9 @@ class BallControlPanel:
         self.rotation_pub.publish(message)
         self.status_var.set("Continuous Rotation 명령을 전송했습니다.")
 
+    def reverse_direction(self):
+        self._publish_int(self.direction_pub, 1, "Reverse Direction")
+
     def release(self, _event=None):
         self._publish_int(self.grasp_pub, -1, "RELEASE")
 
@@ -149,8 +166,9 @@ class BallControlPanel:
         rclpy.spin_once(self.node, timeout_sec=0.0)
         pose_ready = self.pose_pub.get_subscription_count() > 0
         rotation_ready = self.rotation_pub.get_subscription_count() > 0
+        direction_ready = self.direction_pub.get_subscription_count() > 0
         grasp_ready = self.grasp_pub.get_subscription_count() > 0
-        ready = pose_ready and rotation_ready and grasp_ready
+        ready = pose_ready and rotation_ready and direction_ready and grasp_ready
 
         pose_state = tk.NORMAL if pose_ready else tk.DISABLED
         self.normal_button.configure(state=pose_state)
@@ -160,6 +178,9 @@ class BallControlPanel:
         )
         self.rotation_button.configure(
             state=tk.NORMAL if rotation_ready else tk.DISABLED
+        )
+        self.reverse_button.configure(
+            state=tk.NORMAL if direction_ready else tk.DISABLED
         )
         self.release_button.configure(
             state=tk.NORMAL if grasp_ready else tk.DISABLED

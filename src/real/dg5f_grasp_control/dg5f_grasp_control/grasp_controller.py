@@ -819,6 +819,7 @@ class GraspController:
         elif finger in (2, 3, 4):
             target[0] -= np.deg2rad(
                 self._blind_finger_j1_release_deg()
+                * (self.cfg.blind_middle_j1_release_scale if finger == 3 else 1.0)
             )
             if finger != 2:
                 release_deg = (
@@ -850,6 +851,8 @@ class GraspController:
         indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
         target = self.hand_q[indices].copy()
         j1_release_deg = self._blind_finger_j1_release_deg()
+        if finger == 3:
+            j1_release_deg *= float(self.cfg.blind_middle_j1_release_scale)
         if self.blind_rotation_direction >= 0:
             target[0] -= np.deg2rad(
                 0.6 * j1_release_deg if finger == 4 else j1_release_deg

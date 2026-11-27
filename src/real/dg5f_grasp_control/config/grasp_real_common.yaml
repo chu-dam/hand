@@ -30,6 +30,9 @@ grasp_real:
     fric_limit: 1.0
     qdot_alpha: 1.0
 
+    # Reduce middle-finger J1 release/regrasp travel (1.0 = original travel).
+    blind_middle_j1_release_scale: 0.75
+
     alpha1: 3.0
     groped_tau_limit: 3.0
     groped_force_direction_sign: 1.0
