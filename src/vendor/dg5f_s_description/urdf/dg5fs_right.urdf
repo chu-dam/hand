@@ -21,18 +21,6 @@
         iyz="-4.094E-05"
         izz="0.00026984" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_base.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_base.STL" />
-      </geometry>
-    </collision>
   </link>
 
   <link name="link_1_1">
@@ -47,18 +35,6 @@
         iyz="-5.47532784070515E-07"
         izz="1.42561107422787E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_1_1.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_1_1.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_1_1" type="revolute">
     <origin xyz="0.0017 0.018 0.0298" rpy="1.5708 0 1.5708" />
@@ -79,18 +55,6 @@
         iyz="2.68918349004805E-09"
         izz="4.2756006657921E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_1_2.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_1_2.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_1_2" type="revolute">
     <origin xyz="0 0 0.0262" rpy="-1.5708 0 0" />
@@ -111,18 +75,6 @@
         iyz="2.58814901635651E-12"
         izz="2.88575129578708E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_1_3.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_1_3.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_1_3" type="revolute">
     <origin xyz="0.0381 0 0" rpy="1.5708 0 0" />
@@ -143,18 +95,6 @@
         iyz="1.90690550533322E-12"
         izz="3.08011170584953E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_1_4.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_1_4.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_1_4" type="revolute">
     <origin xyz="0.0334 0 0" rpy="0 0 0" />
@@ -175,18 +115,6 @@
         iyz="0"
         izz="1.57367540E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/tactile_tip.STL" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/tactile_tip.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_1_tip" type="fixed">
     <origin xyz="0.0259 0 0" rpy="0 0 0" />
@@ -206,18 +134,6 @@
         iyz="9.53803375200378E-08"
         izz="2.97750215584306E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_2_1.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_2_1.STL" />
-      </geometry>
-    </collision>
   </link>
 
   <joint name="joint_2_1" type="revolute">
@@ -239,18 +155,6 @@
         iyz="2.57170886260518E-12"  
         izz="2.88575134185038E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_2_2.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_2_2.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_2_2" type="revolute">
     <origin xyz="0.02415 0 0.0126" rpy="-1.5708 0 0" />
@@ -271,18 +175,6 @@
         iyz="-2.57446897718841E-12"
         izz="2.88575134703883E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_2_3.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_2_3.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_2_3" type="revolute">
     <origin xyz="0.0334 0 0" rpy="3.1416 0 0" />
@@ -303,18 +195,6 @@
         iyz="5.25212479110355E-13" 
         izz="6.48462245304858E-07" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_2_4.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_2_4.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_2_4" type="revolute">
     <origin xyz="0.0334 0 0" rpy="0 0 0" />
@@ -335,18 +215,6 @@
         iyz="0"
         izz="1.57367540E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/tactile_tip.STL" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/tactile_tip.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_2_tip" type="fixed">
     <origin xyz="0.015 0 0" rpy="0 0 0" />
@@ -366,18 +234,6 @@
         iyz="9.53803375200386E-08"
         izz="2.97750215584307E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_3_1.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_3_1.STL" />
-      </geometry>
-    </collision>
   </link>
 
   <joint name="joint_3_1" type="revolute">
@@ -399,18 +255,6 @@
         iyz="2.57555336979299E-12" 
         izz="2.88575133438956E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_3_2.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_3_2.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_3_2" type="revolute">
     <origin xyz="0.02415 0 0.0126" rpy="-1.5708 0 0" />
@@ -431,18 +275,6 @@
         iyz="2.57170886260224E-12" 
         izz="2.88575134185037E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_3_3.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_3_3.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_3_3" type="revolute">
     <origin xyz="0.0334 0 0" rpy="3.1416 0 0" />
@@ -463,18 +295,6 @@
         iyz="-5.25212479017164E-13"
         izz="6.48462245304858E-07" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_3_4.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_3_4.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_3_4" type="revolute">
     <origin xyz="0.0334 0 0" rpy="0 0 0" />
@@ -495,18 +315,6 @@
         iyz="0"
         izz="1.57367540E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/tactile_tip.STL" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/tactile_tip.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_3_tip" type="fixed">
     <origin xyz="0.015 0 0" rpy="0 0 0" />
@@ -527,18 +335,6 @@
         iyz="9.53803375200376E-08"
         izz="2.97750215584307E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_4_1.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_4_1.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_4_1" type="revolute">
     <origin xyz="0.0013 -0.018 0.08065" rpy="3.1416 -1.5708 0" />
@@ -559,18 +355,6 @@
         iyz="2.60795774687986E-12" 
         izz="2.88575128883981E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_4_2.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_4_2.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_4_2" type="revolute">
     <origin xyz="0.02415 0 0.0126" rpy="-1.5708 0 0" />
@@ -591,18 +375,6 @@
         iyz="2.57170886275898E-12" 
         izz="2.88575134185038E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_4_3.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_4_3.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_4_3" type="revolute">
     <origin xyz="0.0334 0 0" rpy="3.1416 0 0" />
@@ -623,18 +395,6 @@
         iyz="-5.25212478960453E-13"
         izz="6.48462245304859E-07" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_4_4.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_4_4.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_4_4" type="revolute">
     <origin xyz="0.0334 0 0" rpy="0 0 0" />
@@ -655,18 +415,6 @@
         iyz="0"
         izz="1.57367540E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/tactile_tip.STL" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/tactile_tip.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_4_tip" type="fixed">
     <origin xyz="0.015 0 0" rpy="0 0 0" />
@@ -687,18 +435,6 @@
         iyz="8.18232089725759E-07"
         izz="8.823304400008E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_5_1.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_5_1.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_5_1" type="revolute">
     <origin xyz="0.013 -0.01805 0.0364" rpy="0 0 -1.5708" />
@@ -719,18 +455,6 @@
         iyz="1.0640017332601E-07"
         izz="1.25775949305173E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_5_2.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_5_2.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_5_2" type="revolute">
     <origin xyz="0.02445 0 0.0307" rpy="-1.5708 0 0" />
@@ -751,18 +475,6 @@
         iyz="-2.57170886325127E-12"  
         izz="2.88575134185038E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_5_3.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_5_3.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_5_3" type="revolute">
     <origin xyz="0 -0.0272 0" rpy="1.5708 0 -1.5708" />
@@ -783,18 +495,6 @@
         iyz="-1.23331284313986E-12"
         izz="3.08007654224241E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_5_4.dae" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/link_5_4.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_5_4" type="revolute">
     <origin xyz="0.0334 0 0" rpy="0 0 0" />
@@ -815,18 +515,6 @@
         iyz="0"
         izz="1.57367540E-06" />
     </inertial>
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/tactile_tip.STL" />
-      </geometry>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0" />
-      <geometry>
-        <mesh filename="package://dg5f_s_description/meshes/dg5fs_right/tactile_tip.STL" />
-      </geometry>
-    </collision>
   </link>
   <joint name="joint_5_tip" type="fixed">
     <origin xyz="0.0259 0 0" rpy="0 0 0" />

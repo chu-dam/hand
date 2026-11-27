@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 
 import os
-from pathlib import Path
-from time import perf_counter, sleep, time
+from time import sleep, time
 
 import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
-from dg5f_grasp_interfaces.msg import GraspDebug
 from geometry_msgs.msg import Vector3Stamped
+from rclpy.logging import LoggingSeverity
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool, Float64, Float64MultiArray, Int32, String
+from std_msgs.msg import Bool, Float64, Float64MultiArray, Int32
 
 from dg5f_grasp_control.config import RuntimeConfig
 from dg5f_grasp_control.control_utils import pose_pd, publish_effort, zero_effort
@@ -19,21 +18,23 @@ from dg5f_grasp_control.grasp_controller import (
     CARD_INDEX_ID,
     CARD_THUMB_ID,
     GraspController,
-    PINKY_FINGER_ID,
 )
 from dg5f_grasp_control.hand_model import (
-    FINGER_JOINT_INDEX,
     HAND_JOINT_NAMES,
     JOINT_COUNT,
 )
 from dg5f_grasp_control.kinematics import set_hand_side
 from dg5f_grasp_control.mujoco_gravity import MujocoGravityCompensator
-from dg5f_grasp_control.ros_debug import build_grasp_debug_message
-from dg5f_grasp_control.rotation_timing import RotationPhaseTimer, phase_metrics
 
 
 FINGER_NAMES = ("thumb", "index", "middle", "ring", "pinky")
 COMPENSATION_MODE_NAMES = ("FRICTION_ONLY", "GRAVITY_ONLY", "GRAVITY_FRICTION")
+BALL_ESTIMATE_LOG_PREFIXES = ("[BALL_DIAMETER]", "[BALL_CENTER]")
+
+
+def print_ball_estimate(message):
+    if str(message).startswith(BALL_ESTIMATE_LOG_PREFIXES):
+        print(message, flush=True)
 
 
 def compensation_effort(mode, gravity, friction):
@@ -47,12 +48,10 @@ def compensation_effort(mode, gravity, friction):
 
 
 def _default_model_path(hand_side):
-    if hand_side == "right":
-        share_dir = get_package_share_directory("dg5f_s_description")
-        return os.path.join(share_dir, "urdf", "dg5fs_right_w_mount.urdf")
-
-    share_dir = get_package_share_directory("dg5f_grasp_control")
-    return os.path.join(share_dir, "models", "dg5fs_left_w_mount.xml")
+    if hand_side != "right":
+        raise ValueError("this workspace supports the right hand only")
+    share_dir = get_package_share_directory("dg5f_s_description")
+    return os.path.join(share_dir, "urdf", "dg5fs_right_w_mount.urdf")
 
 
 def _declare_and_load_config(node):
@@ -88,29 +87,35 @@ class GraspRealRunner:
         self.pending_teaching_mode = None
         self.pending_teaching_compensation_mode = None
         self.pending_relative_rotation_rad = None
-        self.pending_paper_rotation = False
-        self.pending_center_after_rotation = False
         self.pending_relative_translation_hand = None
         self.pending_continuous_rotation = None
         self.pending_joint_rotation_test = False
         self.rotation_hand_to_world = np.eye(3, dtype=np.float64)
         self.gravity_in_hand_frame = None
-        self.last_debug_publish_time = 0.0
 
         self.teaching_mode = cfg.start_teaching_mode
         self.teaching_compensation_mode = 2
         self.teaching_hold_active = False
         self.teaching_hold_pose = np.zeros(JOINT_COUNT, dtype=np.float64)
 
-        self.controller = GraspController(cfg, log=print)
-        timing_path = Path.home() / ".ros" / f"dg5f_{cfg.hand_side}_rotation_phase_metrics.csv"
-        self.rotation_phase_timer = RotationPhaseTimer(timing_path)
-        node.get_logger().info(f"Rotation phase timing CSV: {timing_path}")
+        self.controller = GraspController(cfg, log=print_ball_estimate)
         self.gravity_comp = MujocoGravityCompensator(model_xml_path)
+        self.controller.set_tactile_link_pose_provider(
+            self.gravity_comp.tactile_link_pose
+        )
+        self.controller.set_tactile_contact_geometry_provider(
+            self.gravity_comp.tactile_contact_geometry
+        )
 
         self.pub = node.create_publisher(Float64MultiArray, cfg.effort_topic, 10)
-        self.debug_pub = node.create_publisher(GraspDebug, cfg.debug_topic, 10)
         node.create_subscription(JointState, cfg.joint_state_topic, self.joint_cb, 10)
+        tactile_topic = cfg.tactile_topic or f"/dg5f_s_{cfg.hand_side}/tactile_contacts"
+        node.create_subscription(
+            Float64MultiArray,
+            tactile_topic,
+            self.tactile_cb,
+            10,
+        )
         node.create_subscription(Int32, cfg.command_topic, self.command_cb, 10)
         node.create_subscription(Int32, cfg.pose_topic, self.pose_type_cb, 10)
         node.create_subscription(Float64, cfg.alpha1_topic, self.alpha1_cb, 10)
@@ -118,18 +123,6 @@ class GraspRealRunner:
             Float64,
             cfg.relative_rotation_deg_topic,
             self.relative_rotation_deg_cb,
-            10,
-        )
-        node.create_subscription(
-            Float64,
-            cfg.relative_rotation_deg_topic + "/paper",
-            lambda msg: self.relative_rotation_deg_cb(msg, paper=True),
-            10,
-        )
-        node.create_subscription(
-            Float64,
-            cfg.relative_rotation_deg_topic + "/paper_sequential",
-            lambda msg: self.relative_rotation_deg_cb(msg, paper=True, center_after_rotation=True),
             10,
         )
         node.create_subscription(
@@ -170,26 +163,14 @@ class GraspRealRunner:
         )
         node.create_subscription(
             Bool,
-            f"/dg5f_grasp_control/{cfg.hand_side}/human_hand_mode",
-            self.human_hand_mode_cb,
+            f"/dg5f_grasp_control/{cfg.hand_side}/blind_tactile_mode",
+            self.blind_tactile_mode_cb,
             10,
         )
         node.create_subscription(
             Float64MultiArray,
             cfg.rotation_matrix_topic,
             self.rotation_matrix_cb,
-            10,
-        )
-        node.create_subscription(
-            Float64MultiArray,
-            f"/dg5f_grasp_control/{cfg.hand_side}/ui_sphere_center_hand",
-            self.ui_sphere_center_hand_cb,
-            10,
-        )
-        node.create_subscription(
-            String,
-            f"/dg5f_grasp_control/{cfg.hand_side}/ui_sphere_estimate_status",
-            self.ui_sphere_estimate_status_cb,
             10,
         )
 
@@ -229,14 +210,11 @@ class GraspRealRunner:
         self.got_state = True
         self.last_joint_state_time = now
 
-    def ui_sphere_center_hand_cb(self, msg):
+    def tactile_cb(self, msg):
         data = np.asarray(msg.data, dtype=np.float64)
-        if data.size < 3 or not np.all(np.isfinite(data[:3])):
+        if data.size < 25 or not np.all(np.isfinite(data[:25])):
             return
-        self.controller.set_ui_sphere_center_hand(data[:3])
-
-    def ui_sphere_estimate_status_cb(self, msg):
-        self.node.get_logger().warn(f"[FK_SPHERE] estimate failed: {msg.data}")
+        self.controller.set_tactile_contacts(data[:25].reshape(5, 5))
 
     def command_cb(self, msg):
         if self.teaching_mode or self.pending_teaching_mode is True:
@@ -313,8 +291,8 @@ class GraspRealRunner:
         if int(msg.data):
             self.controller.request_blind_direction_change()
 
-    def human_hand_mode_cb(self, msg):
-        self.controller.set_human_hand_mode(bool(msg.data))
+    def blind_tactile_mode_cb(self, msg):
+        self.controller.set_blind_use_tactile_estimation(bool(msg.data))
 
     def alpha1_cb(self, msg):
         if self.controller.continuous_rotation_active:
@@ -331,7 +309,7 @@ class GraspRealRunner:
         self.cfg = self.controller.cfg
         self.node.get_logger().info(f"Updated alpha1: {alpha1:.4f}")
 
-    def relative_rotation_deg_cb(self, msg, *, paper=False, center_after_rotation=False):
+    def relative_rotation_deg_cb(self, msg):
         if self.teaching_mode or self.pending_teaching_mode is True:
             self.node.get_logger().warn(
                 "Ignore relative rotation command while Teaching Mode is active."
@@ -353,8 +331,6 @@ class GraspRealRunner:
             return
 
         self.pending_relative_rotation_rad = float(np.deg2rad(angle_deg))
-        self.pending_paper_rotation = paper
-        self.pending_center_after_rotation = center_after_rotation
         self.pending_relative_translation_hand = None
         self.node.get_logger().info(
             f"Queued relative rotation: {angle_deg:.4f} deg "
@@ -427,10 +403,6 @@ class GraspRealRunner:
         self.controller.set_rotation_hand_to_world(rotation_hand_to_world)
         gravity_world = np.array([0.0, 0.0, -9.81], dtype=np.float64)
         self.gravity_in_hand_frame = rotation_hand_to_world.T @ gravity_world
-        self.node.get_logger().info(
-            "Updated hand gravity vector: "
-            f"{np.round(self.gravity_in_hand_frame, 4).tolist()}"
-        )
 
     def _apply_pending_teaching_mode(self):
         if self.pending_teaching_mode is None:
@@ -526,10 +498,7 @@ class GraspRealRunner:
             self.pending_relative_rotation_rad = None
             angle_deg = float(np.rad2deg(angle_rad))
             try:
-                accepted = self.controller.prepare_relative_rotation(
-                    angle_rad, now, paper=self.pending_paper_rotation,
-                    center_after_rotation=self.pending_center_after_rotation,
-                )
+                accepted = self.controller.prepare_relative_rotation(angle_rad, now)
             except ValueError as exc:
                 self.node.get_logger().warn(
                     f"Relative rotation target rejected: {exc}"
@@ -581,10 +550,6 @@ class GraspRealRunner:
         print(f"[ROTATION_MATRIX_TOPIC] {self.cfg.rotation_matrix_topic}")
         print(f"[TEACHING_MODE_TOPIC] {self.cfg.teaching_mode_topic}")
         print(f"[COMPENSATION_MODE_TOPIC] {self.cfg.compensation_mode_topic}")
-        print(
-            f"[DEBUG_TOPIC] {self.cfg.debug_topic} "
-            f"({self.cfg.debug_publish_hz:.1f} Hz, frame={self.cfg.debug_frame_id})"
-        )
         print(
             "[GRASP_TYPE] -1=normal, 0=selected pre-grasp, "
             "1=thumb+index, 2=thumb+middle, 3=thumb+index+middle, "
@@ -641,110 +606,9 @@ class GraspRealRunner:
             f"effort_max={np.max(np.abs(effort)):.3f}"
         )
 
-    def _maybe_publish_debug(
-        self,
-        now,
-        output,
-        controller_torques,
-        commanded_efforts,
-        *,
-        controller_state=None,
-        controller_phase=None,
-    ):
-        publish_hz = float(self.cfg.debug_publish_hz)
-        if publish_hz <= 0.0:
-            return
-        if now - self.last_debug_publish_time < 1.0 / publish_hz:
-            return
-
-        self.last_debug_publish_time = now
-        message = build_grasp_debug_message(
-            controller=self.controller,
-            q=self.hand_q,
-            output=output,
-            controller_torques=controller_torques,
-            commanded_efforts=commanded_efforts,
-            stamp=self.node.get_clock().now().to_msg(),
-            frame_id=self.cfg.debug_frame_id,
-            teaching_mode=self.teaching_mode,
-            controller_state=controller_state,
-            controller_phase=controller_phase,
-        )
-        self.debug_pub.publish(message)
-
     def _print_status(self, output, gravity, friction, effort, qdot):
         if output.state == "GROPED_GRASP":
-            if (
-                self.controller.paper_rotation_active
-                and output.relative_rotation_phase in {"rotating", "rotation_reached", "centering"}
-            ):
-                center_error = self.controller.relative_rotation_pivot - output.cg
-                center_force = sum(output.center_hold_forces.values(), np.zeros(3))
-                error_frame = "hand"
-                if self.controller.paper_center_after_rotation:
-                    rotation = self.controller.rotation_hand_to_world
-                    center_error = self.controller.paper_center_target_world - rotation @ output.cg
-                    center_error[2] = 0.0
-                    center_force = rotation @ center_force
-                    error_frame = "world_xy"
-                center_force_norm = float(np.linalg.norm(center_force))
-                center_limit = float(self.cfg.paper_rotation_center_force_limit)
-                self.node.get_logger().info(
-                    "[ROTATION_CENTER] "
-                    f"phase={output.relative_rotation_phase} | frame={error_frame} | "
-                    f"error_mm={np.round(1000.0 * center_error, 2).tolist()} | "
-                    f"error_norm_mm={1000.0 * np.linalg.norm(center_error):.2f} | "
-                    f"force_N={np.round(center_force, 3).tolist()} | "
-                    f"force_norm_N={center_force_norm:.3f}/{center_limit:.3f} | "
-                    f"saturated={center_limit > 0.0 and center_force_norm >= center_limit - 1e-6} | "
-                    f"kp={self.cfg.paper_rotation_center_kp} | "
-                    f"kd={self.cfg.paper_rotation_center_kd}"
-                )
-            pinky_j1 = int(FINGER_JOINT_INDEX[PINKY_FINGER_ID][0])
-            pinky_target = output.inactive_pd_target[pinky_j1]
-            target_text = "nan" if np.isnan(pinky_target) else f"{pinky_target:.4f}"
-            print(
-                "[PINKY_J1_DEBUG] "
-                f"active_count={output.active_finger_count} | "
-                f"use_fingers={output.use_fingers} | "
-                f"target={target_text} | "
-                f"q={self.hand_q[pinky_j1]:.4f} | "
-                f"qdot={qdot[pinky_j1]:.4f} | "
-                f"gravity={gravity[pinky_j1]:.4f} | "
-                f"friction={friction[pinky_j1]:.4f} | "
-                f"inactive_pd={output.inactive_pd[pinky_j1]:.4f} | "
-                f"grasp_tau={output.grasp_tau[pinky_j1]:.4f} | "
-                f"final_effort={effort[pinky_j1]:.4f}"
-            )
-            alpha_text = {finger: round(value, 4) for finger, value in output.alpha.items()}
-            print(
-                f"[{output.state}] t={output.state_elapsed:.2f} | "
-                f"alpha={alpha_text} | "
-                f"cg={np.round(output.cg, 4)} | "
-                f"cv={np.round(output.cv, 4)} | "
-                f"grasp_tau_max={np.max(np.abs(output.grasp_tau)):.4f} | "
-                f"relative_rotation_phase={output.relative_rotation_phase} | "
-                f"relative_target_deg="
-                f"{np.degrees(output.relative_rotation_target_rad):.3f} | "
-                f"relative_current_deg="
-                f"{np.degrees(output.relative_rotation_current_rad):.3f} | "
-                f"relative_error_deg="
-                f"{np.degrees(output.relative_rotation_error_rad):.3f} | "
-                f"rotation_moment="
-                f"{output.relative_rotation_command_moment:.4f} | "
-                f"translation_phase={output.relative_translation_phase} | "
-                f"translation_error_mm="
-                f"{np.round(1000.0 * output.relative_translation_error, 3)} | "
-                f"translation_force="
-                f"{np.round(output.relative_translation_command_force, 3)} | "
-                f"translation_tau_max="
-                f"{np.max(np.abs(output.translation_torques)):.4f} | "
-                f"cv_bias={output.effective_thumb_centroid_bias:.4f} | "
-                f"force_balance="
-                f"{output.relative_rotation_force_balance_blend:.3f} | "
-                f"use_fingers={output.use_fingers} | "
-                f"effort_max={np.max(np.abs(effort)):.3f}"
-            )
+            return
         elif output.state == "CARD_GRASP":
             now = time()
             phase = self.controller.card_phase
@@ -828,9 +692,6 @@ class GraspRealRunner:
 
     def run(self):
         qdot = np.zeros(JOINT_COUNT, dtype=np.float64)
-        last_log = 0.0
-
-        self._print_start_info()
 
         try:
             while rclpy.ok():
@@ -844,8 +705,6 @@ class GraspRealRunner:
 
                 now = time()
                 qdot = self.hand_qdot.copy()
-                previous_pd_target = self.controller.inactive_pd_target.copy()
-
                 self.controller.sync_joint_state(self.hand_q)
                 if (
                     self.controller.state == "CARD_GRASP"
@@ -884,7 +743,6 @@ class GraspRealRunner:
                         gravity,
                         friction,
                     )
-                    controller_torques = np.zeros(JOINT_COUNT, dtype=np.float64)
                 elif self.teaching_hold_active:
                     # After Teaching Mode is turned off, capture and hold the
                     # taught pose until a new grasp_type or pose_type arrives.
@@ -897,11 +755,9 @@ class GraspRealRunner:
                         limit=self.cfg.pose_pd_limit,
                     )
                     effort = gravity + friction + hold_pd
-                    controller_torques = hold_pd
                 else:
                     output = self.controller.step(self.hand_q, qdot, now)
                     effort = gravity + friction + output.tau
-                    controller_torques = output.tau
 
                 effort = np.clip(
                     effort,
@@ -909,88 +765,18 @@ class GraspRealRunner:
                     self.cfg.hand_limit,
                 )
                 publish_effort(self.pub, effort)
-                self._record_rotation_phase(previous_pd_target, qdot)
-
-                if self.teaching_mode:
-                    debug_state = COMPENSATION_MODE_NAMES[
-                        self.teaching_compensation_mode
-                    ]
-                    debug_phase = "active"
-                elif self.teaching_hold_active:
-                    debug_state = "TEACHING_HOLD"
-                    debug_phase = "holding"
-                else:
-                    debug_state = None
-                    debug_phase = None
-                self._maybe_publish_debug(
-                    now,
-                    output,
-                    controller_torques,
-                    effort,
-                    controller_state=debug_state,
-                    controller_phase=debug_phase,
-                )
-
-                if now - last_log >= self.cfg.log_dt:
-                    last_log = now
-                    if self.teaching_mode:
-                        self._print_teaching_status(gravity, friction, effort, qdot)
-                    elif self.teaching_hold_active:
-                        self._print_teaching_hold_status(
-                            hold_err,
-                            hold_pd,
-                            gravity,
-                            friction,
-                            effort,
-                            qdot,
-                        )
-                    else:
-                        self._print_status(output, gravity, friction, effort, qdot)
 
                 sleep_time = self.cfg.dt - (time() - loop_start)
                 if sleep_time > 0.0:
                     sleep(sleep_time)
         finally:
-            print("[STOP] zero effort")
             zero_effort(self.pub)
-            self._record_rotation_phase(stop=True)
-
-    def _record_rotation_phase(self, previous_pd_target=None, qdot=None, stop=False):
-        if self.rotation_phase_timer is None:
-            return
-        phase = (
-            self.controller.continuous_rotation_phase
-            if self.controller.continuous_rotation_active
-            and not (stop or self.teaching_mode or self.teaching_hold_active)
-            else None
-        )
-        target_error_deg = None
-        joint_velocity_rad_s = None
-        previous_phase = self.rotation_phase_timer.phase
-        if previous_phase is not None and previous_phase != phase:
-            target = (
-                self.controller.inactive_pd_target
-                if previous_pd_target is None
-                else previous_pd_target
-            )
-            target_error_deg, joint_velocity_rad_s = phase_metrics(
-                previous_phase,
-                self.hand_q,
-                self.hand_qdot if qdot is None else qdot,
-                target,
-            )
-        try:
-            self.rotation_phase_timer.record(
-                phase, perf_counter(), target_error_deg, joint_velocity_rad_s
-            )
-        except OSError as exc:
-            self.node.get_logger().warn(f"Rotation phase timing disabled: {exc}")
-            self.rotation_phase_timer = None
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = rclpy.create_node("grasp_real")
+    node.get_logger().set_level(LoggingSeverity.ERROR)
     try:
         cfg, model_xml_path = _declare_and_load_config(node)
         GraspRealRunner(node, cfg, model_xml_path).run()

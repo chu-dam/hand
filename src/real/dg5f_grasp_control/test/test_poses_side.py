@@ -1,15 +1,22 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
 from dg5f_grasp_control.config import RuntimeConfig
 from dg5f_grasp_control.grasp_controller import GraspController
-from dg5f_grasp_control.grasp_real_node import GraspRealRunner, compensation_effort
+from dg5f_grasp_control.grasp_real_node import (
+    GraspRealRunner,
+    compensation_effort,
+    print_ball_estimate,
+)
+from dg5f_grasp_control.hand_model import FINGER_JOINT_INDEX
 from dg5f_grasp_control.poses import (
     LEFT_POSE_TYPE_TARGETS,
     RIGHT_HAND_BLIND_GRASP_INITIAL_POSE,
     RIGHT_HAND_BLIND_GRASP_PRE_ROTATION_POSE,
+    RIGHT_HAND_CONTINUOUS_ROTATION_POSE,
     RIGHT_HAND_PRE_ROTATION_POSE,
     RIGHT_POSE_TYPE_TARGETS,
     get_pose_type_targets,
@@ -17,6 +24,30 @@ from dg5f_grasp_control.poses import (
 
 
 class PoseSideTest(unittest.TestCase):
+    def test_runtime_log_filter_only_prints_ball_estimates(self):
+        with patch("builtins.print") as print_mock:
+            print_ball_estimate("[COMMAND] grasp_type=5")
+            print_ball_estimate("[BALL_DIAMETER] diameter_mm=75.00")
+            print_ball_estimate("[BALL_CENTER] center_hand_mm=[97.0, 0.0, 50.0]")
+
+        self.assertEqual(
+            [call.args[0] for call in print_mock.call_args_list],
+            [
+                "[BALL_DIAMETER] diameter_mm=75.00",
+                "[BALL_CENTER] center_hand_mm=[97.0, 0.0, 50.0]",
+            ],
+        )
+        self.assertTrue(all(
+            call.kwargs == {"flush": True}
+            for call in print_mock.call_args_list
+        ))
+
+    def test_pre_rotation_copies_blind_grasping_pose(self):
+        np.testing.assert_array_equal(
+            RIGHT_HAND_PRE_ROTATION_POSE,
+            RIGHT_HAND_BLIND_GRASP_PRE_ROTATION_POSE,
+        )
+
     def test_compensation_effort_modes(self):
         gravity = np.array([1.0, 2.0])
         friction = np.array([0.1, -0.2])
@@ -66,17 +97,8 @@ class PoseSideTest(unittest.TestCase):
                 0.6767, 1.2765, 0.9765, 0.9097,
             ],
         )
-        np.testing.assert_allclose(
-            RIGHT_HAND_PRE_ROTATION_POSE,
-            [
-                0.3875, -1.3275, -0.0548, 0.8802,
-                -0.3433, 0.6871, 0.5681, 0.4410,
-                0.0668, 0.5852, 0.5589, 0.5121,
-                0.3669, 0.7437, 0.4677, 0.5086,
-                0.5739, 1.2041, 0.7940, 0.9023,
-            ],
-        )
-
+        self.assertEqual(RIGHT_HAND_CONTINUOUS_ROTATION_POSE.shape, (20,))
+        self.assertTrue(np.all(np.isfinite(RIGHT_HAND_CONTINUOUS_ROTATION_POSE)))
     def test_invalid_hand_side_is_rejected(self):
         with self.assertRaises(ValueError):
             get_pose_type_targets("invalid")
@@ -92,34 +114,55 @@ class PoseSideTest(unittest.TestCase):
 
         self.assertEqual(runner.pending_pose_type, 5)
 
-    def test_both_pre_rotation_poses_use_same_pd_gains(self):
+    def test_pre_rotation_uses_its_own_pose_pd_gains(self):
         controller = GraspController(
             RuntimeConfig(
                 hand_side="right",
                 pose_kp=0.10,
                 pose_kd=0.0,
                 pose_pd_limit=1.0,
+                pre_rotation_pose_kp=0.20,
+                pre_rotation_pose_kd=0.0,
+                pre_rotation_pose_pd_limit=1.0,
+                pre_rotation_pinky_j1_kp=0.40,
+                pre_rotation_pinky_j1_kd=0.0,
+                pre_rotation_pinky_j1_tau_limit=2.0,
+            ),
+            log=None,
+        )
+        controller.apply_pose_type(5, now=1.0)
+        target = RIGHT_HAND_PRE_ROTATION_POSE
+
+        output = controller.step(
+            target - 0.1,
+            np.zeros(20),
+            now=1.1,
+        )
+
+        expected = np.full(20, 0.02)
+        expected[FINGER_JOINT_INDEX[5][0]] = 0.04
+        np.testing.assert_allclose(output.tau, expected, atol=1e-12)
+
+    def test_blind_grasp_pre_rotation_uses_its_own_pose_pd_gains(self):
+        controller = GraspController(
+            RuntimeConfig(
+                hand_side="right",
                 blind_grasp_pre_rotation_pose_kp=3.0,
                 blind_grasp_pre_rotation_pose_kd=5.0,
                 pre_rotation_pose_pd_limit=10.0,
             ),
             log=None,
         )
-        for pose_type, target in (
-            (5, RIGHT_HAND_PRE_ROTATION_POSE),
-            (6, RIGHT_HAND_BLIND_GRASP_PRE_ROTATION_POSE),
-        ):
-            controller.apply_pose_type(pose_type, now=1.0)
-            output = controller.step(
-                target - 0.1,
-                np.full(20, 0.01),
-                now=1.1,
-            )
-            np.testing.assert_allclose(
-                output.tau,
-                np.full(20, 0.25),
-                atol=1e-12,
-            )
+        controller.apply_pose_type(6, now=1.0)
+        target = RIGHT_HAND_BLIND_GRASP_PRE_ROTATION_POSE
+
+        output = controller.step(
+            target - 0.1,
+            np.full(20, 0.01),
+            now=1.1,
+        )
+
+        np.testing.assert_allclose(output.tau, np.full(20, 0.25), atol=1e-12)
 
 if __name__ == "__main__":
     unittest.main()

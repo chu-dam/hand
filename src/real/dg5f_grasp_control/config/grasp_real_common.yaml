@@ -1,31 +1,25 @@
-# Common runtime defaults. Hand-specific gains are applied afterward from
-# grasp_real_left_gains.yaml or grasp_real_right_gains.yaml.
+# Common runtime defaults for the right-hand ball controller.
 grasp_real:
   ros__parameters:
-    hand_side: left
-    joint_state_topic: /dg5f_s_left/joint_states
-    effort_topic: /dg5f_s_left/effort_controller/commands
-    command_topic: /grasp_type
-    pose_topic: /pose_type
-    alpha1_topic: /dg5f_grasp_control/alpha1_cmd
-    relative_translation_topic: /dg5f_grasp_control/relative_translation_cmd
-    relative_rotation_deg_topic: /dg5f_grasp_control/relative_rotation_deg_cmd
-    continuous_rotation_topic: /dg5f_grasp_control/continuous_rotation_cmd
-    rotation_matrix_topic: /dg5f_grasp_control/rotation_matrix_cmd
-    teaching_mode_topic: /dg5f_grasp_control/teaching_mode
-    compensation_mode_topic: /dg5f_grasp_control/compensation_mode
-    debug_topic: /dg5f_grasp_control/debug
+    hand_side: right
+    joint_state_topic: /dg5f_s_right/joint_states
+    effort_topic: /dg5f_s_right/effort_controller/commands
+    command_topic: /dg5f_grasp_control/right/grasp_type
+    pose_topic: /dg5f_grasp_control/right/pose_type
+    alpha1_topic: /dg5f_grasp_control/right/alpha1_cmd
+    relative_translation_topic: /dg5f_grasp_control/right/relative_translation_cmd
+    relative_rotation_deg_topic: /dg5f_grasp_control/right/relative_rotation_deg_cmd
+    continuous_rotation_topic: /dg5f_grasp_control/right/continuous_rotation_cmd
+    rotation_matrix_topic: /dg5f_grasp_control/right/rotation_matrix_cmd
+    teaching_mode_topic: /dg5f_grasp_control/right/teaching_mode
+    compensation_mode_topic: /dg5f_grasp_control/right/compensation_mode
     debug_frame_id: link_base
-    debug_publish_hz: 20.0
 
     dt: 0.005
     hand_limit: 7.5
     log_dt: 0.25
 
     use_finger_count: 3
-
-    # Known 75 mm sphere: estimate its center from fingertip FK and adapt releases.
-    blind_sphere_adaptation_enabled: true
 
     pose_kp: 0.285
     pose_kd: 0.05

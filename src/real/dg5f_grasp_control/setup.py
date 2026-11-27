@@ -1,5 +1,3 @@
-from glob import glob
-
 from setuptools import find_packages, setup
 
 package_name = "dg5f_grasp_control"
@@ -13,17 +11,13 @@ setup(
         ("share/" + package_name, ["package.xml"]),
         ("share/" + package_name + "/config", [
             "config/grasp_real_common.yaml",
-            "config/grasp_real_left_gains.yaml",
             "config/grasp_real_right_gains.yaml",
         ]),
         ("share/" + package_name + "/launch", [
-            "launch/grasp_real.launch.py",
+            "launch/ball_control.launch.py",
             "launch/grasp_right_compensation.launch.py",
-            "launch/grasp_with_effort.launch.py",
             "launch/grasp_with_effort_right.launch.py",
         ]),
-        ("share/" + package_name + "/models", ["models/dg5fs_left_w_mount.xml"]),
-        ("share/" + package_name + "/models/meshes", glob("models/meshes/*.STL")),
     ],
     install_requires=["setuptools", "PyYAML"],
     zip_safe=True,
@@ -33,6 +27,7 @@ setup(
     license="Apache-2.0",
     entry_points={
         "console_scripts": [
+            "ball_control_panel = dg5f_grasp_control.ball_control_panel:main",
             "grasp_real = dg5f_grasp_control.grasp_real_node:main",
         ],
     },
