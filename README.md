@@ -284,6 +284,23 @@ MuJoCo를 source tree에서 직접 실행하면 `src/real/dg5f_grasp_control`을
 사용합니다. 오른손 Pre-rotation 상태에서
 `continuous_rotation_cmd=true`를 보내면 `5F grasp → -10° rotation →
 index/middle/ring/pinky 순차 release/regrasp`를 반복하고, `false`로 중지합니다.
+Blind 연속 회전은 구 지름·중심 추정을 사용하지 않습니다. 첫 5F 파지가 안정되면
+그 관절 자세를 저장하고 중지 해제로 진행하며, 이후 재파지 완료 시 다음 해제 단계로
+바로 넘어갑니다. 구 추정 대기, 반지름별 J1 보간, 구 중심 높이 기반 IK 보정과
+구 중심 높이 범위에 따른 자동 종료는 제거했습니다. 검지·중지·약지 J1 기본값은
+`blind_finger_j1_release_deg=19°`이며 기존 방향별 비율을 유지합니다.
+PCA 타원 시각화와 Rotation 버튼의 타원 기준 회전은 그대로 사용합니다.
+새끼 해제는 첫 5F 안정 파지와 각 5F 재파지 완료 때 저장한 PCA 타원 중심을 사용합니다.
+해제 직전 FK 끝점과 pre-rotation 자세의 FK 끝점이 만드는 직선에서, 현재점 기준
+PCA 중심과 멀어지는 방향을 선택해 10 mm 목표점을 생성합니다. 이 목표점만 J1~J4
+관절 제한 내에서 한 번 IK로 풀어 joint PD에 전달하며 직선 경로는 강제하지 않습니다.
+`blind_pinky_release_distance_m=0.010`으로 거리를 조절합니다. IK 시작값은 현재
+파지각이며 위치 잔차 0.5 mm 이내의 해만 사용합니다. 중심·방향이 없거나 목표가
+도달 불가능하면 5F 파지로 돌아가 `blind_pinky_release_error`에서 대기합니다.
+이후 단계 전환은 기존 속도·시간 조건을 유지하며, 10 mm는 실제 접촉 해제 측정값이 아닌
+FK 목표입니다. 구름·미끄럼과 이동 중 간섭은 별도로 확인해야 합니다.
+구 관련 필드를 제거한 `GraspDebug` 메시지를 사용하므로 변경 후 ROS 제어 노드와
+rosbridge를 재시작하고 웹 UI를 새로고침해야 합니다.
 
 ---
 
@@ -420,6 +437,100 @@ npm run dev
 [`web_ui/README.md`](web_ui/README.md)를 참고하십시오.
 
 ---
+
+### Current-grasp local surface estimate (UI experiment)
+
+The scene panel fits five virtual contact points derived from the current FK
+fingertips once each. It no longer
+requires reference capture or a before/after height change. All five fingers
+must be active in a live `GROPED_GRASP` with `link_base` coordinates.
+
+The existing PCA center is computed from the unmodified FK points. For this
+experiment only, the thumb origin is extended 5 mm along its terminal-link
+direction, calculated from its four encoder angles and the hand-specific FK.
+Each origin is then moved 9 mm toward that PCA center to form a virtual contact.
+The local surface fit uses these virtual contacts. Small markers show their
+positions; triangle meshes are not displayed.
+The original PCA ellipse, motor-control FK and grasp/rotation control are unchanged.
+Missing thumb angles/PCA or a center within 9 mm of an origin disables the
+virtual-contact estimate rather than reusing raw points.
+
+The local model is `(y-cy)^2 + (z-cz)^2 = r0^2 + k*(x-x0)` with hand-local X
+as height. Four parameters (YZ center, reference squared radius and squared-radius
+slope) are fitted by scaled QR least squares. The radius slope at the mean X
+position is `k/(2*r0)`. The raw model sign is not a reliable
+regrasp recommendation. An untapered elliptical cylinder can produce the same
+five points as a tapered circular envelope, even with zero residual. This
+counterexample is covered by the model tests. The fit does not locate an
+object center or a global maximum section.
+
+The scene displays only `out` when the fitted radius slope is below 0.13
+mm/mm, or `in` when it is at least 0.13. This is the user-selected display rule,
+not the raw slope sign. The badge initially shows a stable estimate from the
+first 5F grasp, plus its signed IK target offset in mm. During an idle 5F grasp,
+five stable samples are collected once the joints stop; when a blind sequence
+starts directly from pre-grasp, its existing initial-settle capture can supply
+the initial estimate without an additional transition wait. It retains that
+result during partial grasps and the next sampling window until a new final
+estimate is accepted. Per-finger IK applied displacements remain in backend
+debug data but are not shown in the badge. The displayed offset is a requested
+IK endpoint displacement, not measured object motion. It stays hidden until
+an initial estimate is available or when disconnected. Stopping clears the
+estimate; an idle stable 5F grasp can subsequently acquire a new initial value.
+The detailed metrics table and sample-download
+button are removed. Triangle meshes are hidden.
+
+The estimator still withholds its internal model direction for insufficient
+height span, poorly conditioned layouts, invalid radii, one-sided contacts,
+excessive residual or insufficient radius change. As in the previous wider-side
+row, the badge and feedback use the finite slope, including fits whose internal
+model direction is withheld. The fit remains a heuristic.
+
+This is a circular-section, X-parallel-centerline approximation of the
+virtual-contact envelope. Tilt, elliptical sections, rolling and unknown fingertip
+contact offsets can bias the estimate. No spherical-center estimator is used.
+The fit uses five unique virtual contacts, not six independent triangle samples.
+
+### Slope-based blind regrasp X feedback
+
+At the existing settled 5F capture points, the controller calculates the PCA
+center, the 5 mm thumb extension, 9 mm virtual-contact offsets and radius slope.
+Before the first final estimate it caches those captures as before. Once a
+final five-sample estimate exists, intermediate captures only refresh the
+pinky/PCA center; they do not overwrite the final feedback slope or offset.
+Invalid samples clear the new sampling window and block advancement, while the
+previous final estimate remains displayed. Stopping clears the final estimate.
+
+With `e = slope - 0.13`, the requested offset is `15*e` mm when e is positive
+and `17*e` mm otherwise, clipped to ±4 mm. For example, slopes 0.23 and 0.03
+request +1.50 mm and −1.70 mm respectively. Feedback is enabled by default;
+`surface_feedback_enabled` and the adjacent `surface_feedback_*` parameters in
+the common YAML control the gains, target and maximum offset.
+
+Only after 3F rotation/alignment and pinky regrasp back to 5F, the controller
+waits for five consecutive finite slopes, sampled at 50 ms intervals by default
+(`surface_feedback_sample_sec`). Every value must be within ±0.006 of their
+mean. Unstable windows keep sliding, invalid data or a long sampling gap resets
+the window, and the ordinary motion timeout cannot bypass this condition.
+The accepted mean becomes the cached slope and correction for the next stage.
+Initial grasp and other regrasp stages retain their original completion rules.
+
+The correction reuses the former sphere-X release IK sites for index/ring and
+thumb: add the offset to the nominal release endpoint's hand-local X, then run
+bounded IK and let the existing inactive-finger joint PD consume the target.
+Thumb J1 is fixed. Unreachable offsets are reduced, and failed IK keeps the
+nominal target. IK tolerance is smaller than sub-mm requests. Middle/pinky
+release, rotation targets and ordinary grasp torques retain their existing paths.
+The former application conditions are preserved: no tactile-feedback sequence,
+and reverse direction or an established first-forward-cycle base pose. Thus the
+first forward cycle establishes its base without this correction.
+
+`[SURFACE_X_CAPTURE]` logs the slope and requested mm; `[SURFACE_X_REGRASP]` logs
+requested versus actual FK endpoint displacement and IK status per finger.
+`GraspDebug` publishes the cached slope, offset, applied offsets and IK status.
+The actual object displacement is not measured by these values. Rebuild the
+ROS interfaces and controller, restart the controller/rosbridge, and refresh
+the UI after installing this change.
 
 ## 1. Grasp Type Command
 
@@ -573,65 +684,31 @@ fhat_i      = (Cg - P_i) / d_i
 
 ### Relative rotation command
 
-`grasp_type=1~5`로 물체를 잡은 상태에서 다음 topic에 signed degree를 보내면,
-명령 순간의 fingertip 접촉 형상을 기준으로 한 상대 회전을 시작합니다. 이 값은
-절대 각도가 아니며, 새 명령은 그 순간의 접촉 형상을 다시 0°로 잡습니다.
+Rotation 버튼과 real/simulation 각도 topic은 2F-I/2F-M, 3F, 4F, 5F 파지를 지원합니다.
+`/dg5f_grasp_control/relative_rotation_deg_cmd`에 `std_msgs/msg/Float64`로 signed degree를
+보내며, 기본 제한은 ±45°입니다. 양수는 hand +X 쪽을 향하는 UV 법선의 right-hand-rule 방향입니다.
+정상 force-balance cycle 이후 명령할 수 있으며, 손가락 구성 전환 중에는 잠깁니다.
 
-```bash
-ros2 topic pub --once \
-  /dg5f_grasp_control/relative_rotation_deg_cmd \
-  std_msgs/msg/Float64 \
-  "{data: 30.0}"
-```
+5F는 명령 시 FK 끝점과 반지름 5 mm를 반영한 PCA 타원 중심/UV 평면을,
+3F/4F는 파지 중심과 접촉 평면을, 2F는 중점과 설정된 법선을 기준으로 고정합니다.
+회전각은 시작 UV 평면에 투영한 엄지→중지 벡터로 추정하고, 중지가 없으면 검지를 사용합니다.
 
-- 양수: 손바닥 법선(`link_base -X`) 기준 right-hand-rule CCW 상대 회전
-- 음수: 같은 축 기준 CW 상대 회전
-- 각도 크기 제한 없음
-- `0`, `NaN`, `Inf`: 거부
-- `grasp_type=1~5`: 최소 한 번의 정상 force-balance control cycle이 확인되면,
-  즉시 `rotating` 시작
-- 손가락 추가·제거 전환 중이거나 Teaching Hold 중인 경우 명령 거부
-- `force_balance_error` 상태에서는 명령을 거부하며 grasp type 재선택 필요
+회전 추가력은 합력 0을 만족하도록 재배분합니다. 회전으로 인한 손끝 평균 위치의
+이동을 제외한 **FK 파지 기준점의 병진 오차**에는 제한된 PD 보정력을 추가합니다.
+`ellipse_rotation_center_kp=80 N/m`, `ellipse_rotation_center_kd=2 N s/m`,
+`ellipse_rotation_center_force_limit=2 N`가 기본값입니다. 회전력과 보정력을 합한
+각 손끝 힘이 `relative_rotation_force_limit`를 넘으면 전체를 같은 비율로 줄입니다.
+2F는 모든 모멘트 축을 독립적으로 제어할 수 없으므로 합력과 명령 축 모멘트를 우선합니다.
 
-회전 경로는 논문 식 (16)~(17) 및 DLS/null-space 제어와 분리되어 있습니다.
-명령 순간 엄지 위치 `Pt,0`와 각 `Pi,0`를 한 번만 저장합니다. 엄지는
-기존 파지력만 유지하고 회전 추가력은 0으로 둡니다. 나머지 손가락은 다음 목표를
-추종합니다.
+손끝 추정각 오차가 기본 ±1° 이내에 들어오거나 timeout/오류가 발생하면
+회전력과 위치 보정력을 제거하고 기본 파지력을 유지합니다. 위치 이탈이
+`relative_rotation_position_error_limit_m`(기본 25 mm)를 넘으면 오류로 종료합니다.
+명령 종료 후에도 시작 후 1.5초 관측 창 안에서는 각도 관측을 계속하며, 회전력을 다시 켜지 않습니다.
 
-```text
-Fr,thumb = 0
-Pi,d = Pt + R(theta_ref)(Pi,0 - Pt,0)     # non-thumb only
-Fr,i = relative_rotation_position_kp
-       / max(rho_i, relative_rotation_radius_min)
-       * (Pi,d - Pi)
-     + relative_rotation_position_kd
-       / max(rho_i, relative_rotation_radius_min)
-       * (Pdot_i,d - Pdot_i)
-Fi   = Fg,i + Fr,i
-tau_i = Ji.T Fi
-```
-
-기본값은 `relative_rotation_position_kp=24.0`, `relative_rotation_position_kd=0.0`이며
-실제 기구의 감쇠를 사용합니다. 필요할 때만 D 게인을 설정합니다.
-
-`theta_ref`만 0에서 명령각까지 smoothstep으로 증가하고, 목표 계산의 기준 좌표는
-현재 비엄지 좌표로 갱신하지 않습니다. `Pt`에는 현재 엄지 위치를 사용하므로 엄지가
-조금 이동하면 비엄지 목표도 같은 만큼 병진하고, 저장된 상대 회전 목표는 변하지
-않습니다. 현재 손끝 속도는 `Ji*qdot`, 목표 속도는 엄지 속도와 smoothstep
-각속도로 계산하여 D항에 사용합니다. 손끝 위치 오차·회전력·최종
-관절 토크에는 각각 제한이 적용됩니다. 최종 목표에 대한 모든 손끝 오차가
-허용 범위 이내가 되면 `rotation_reached`가 되지만, 비엄지 손가락의 Cartesian
-PD는 명령 시작 후 1초가 될 때까지만 목표 유지용으로 적용됩니다. 1초가 되면
-도달 여부와 관계없이 `rotation_timeout`으로 전환하고 `Fr`을 0으로 만들어
-기본 파지력만 유지합니다.
-`controller_phase`는
-`rotating`, `rotation_reached`, `rotation_timeout`, `rotation_error` 중 하나를
-표시하며 pose/grasp 변경 또는 Teaching ON은 목표와 phase를 초기화합니다.
-
-> 현재각은 물체 pose 센서가 아니라 FK로 계산한 fingertip 접촉 다각형의 회전으로
-> 추정합니다. 비엄지 손가락 벡터를 현재 엄지 위치 기준으로 계산하므로 centroid
-> 이동은 허용됩니다. 접촉이 미끄러지거나 구르면 표시 각도와 실제 물체각이 달라질 수
-> 있으므로 최초 시험은 작은 각도에서 수행하십시오.
+이 위치 피드백은 실제 물체 중심 센서가 아닙니다. 구름·미끄럼·접촉 변화로 오차가
+생길 수 있고, 관절 토크 포화 이후의 실제 합력/모멘트나 중심 고정은 보장되지 않습니다.
+기존 엄지 pivot 기반 Cartesian PD는 내부 legacy 호출에만 남아 있습니다.
+상세 식과 조건은 [real controller README](src/real/dg5f_grasp_control/README.md#relative-rotation-command)를 참고하십시오.
 
 ### Fingertip collision repel (중지<->약지<->새끼 간 충돌 방지용)
 

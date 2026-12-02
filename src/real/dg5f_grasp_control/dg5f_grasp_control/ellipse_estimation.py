@@ -5,6 +5,41 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.optimize import least_squares
 
+FINGERTIP_RADIUS_M = 0.009
+
+
+def allocate_rotation_wrench(points, center, axis, moment, hold_force, force_limit):
+    """Minimum-norm rotation/hold forces, limited together to preserve the wrench."""
+    points = np.asarray(points, dtype=float)
+    center, axis, hold_force = (np.asarray(x, dtype=float) for x in (center, axis, hold_force))
+    if (points.ndim != 2 or points.shape[1] != 3 or len(points) < 2
+            or any(x.shape != (3,) for x in (center, axis, hold_force))
+            or not all(np.all(np.isfinite(x)) for x in (points, center, axis, hold_force))
+            or not np.all(np.isfinite([moment, force_limit])) or force_limit <= 0
+            or np.linalg.norm(axis) <= 1e-12):
+        return None
+    axis = axis / np.linalg.norm(axis)
+    mean = points.mean(axis=0)
+    radii = points - mean
+    inertia = sum(np.dot(r, r) * np.eye(3) - np.outer(r, r) for r in radii)
+    moments = np.column_stack((moment * axis, -np.cross(mean - center, hold_force)))
+    spin = np.linalg.lstsq(inertia, moments, rcond=1e-6)[0]
+    if np.allclose(inertia @ spin, moments, atol=1e-9, rtol=1e-5):
+        rotation = np.cross(spin[:, 0], radii)
+        hold = hold_force / len(points) + np.cross(spin[:, 1], radii)
+    else:
+        # Two contacts cannot control all torque axes: preserve net force and commanded-axis moment.
+        tangents = np.cross(axis, radii)
+        leverage = np.sum(tangents ** 2)
+        if leverage <= 1e-12:
+            return None
+        rotation = moment / leverage * tangents
+        hold_moment = np.dot(np.cross(mean - center, hold_force), axis)
+        hold = hold_force / len(points) - hold_moment / leverage * tangents
+    peak = np.max(np.linalg.norm(rotation + hold, axis=1))
+    scale = min(1., force_limit / max(peak, 1e-12))
+    return rotation * scale, hold * scale
+
 
 @dataclass
 class RotationFrame:
@@ -86,15 +121,15 @@ def fit_ellipse_section(points, plane=None):
         return None
     initial_axes = np.sqrt(2 * values[::-1])
     scale = initial_axes[0]
-    radius = 0.005 / scale
-    if initial_axes[1] <= 0.005001:
+    radius = FINGERTIP_RADIUS_M / scale
+    if initial_axes[1] <= FINGERTIP_RADIUS_M + 1e-6:
         return None
     initial_direction = vectors[:, 1]
     angle = np.arctan2(initial_direction[1], initial_direction[0])
     c, s = np.cos(angle), np.sin(angle)
     rotation = np.array([[c, -s], [s, c]])
     samples = projected / scale
-    axes = (initial_axes - 0.005) / scale
+    axes = (initial_axes - FINGERTIP_RADIUS_M) / scale
     local = samples @ rotation
     phases = np.arctan2(local[:, 1] / axes[1], local[:, 0] / axes[0])
     initial = np.r_[0., 0., np.log(axes), angle, phases]

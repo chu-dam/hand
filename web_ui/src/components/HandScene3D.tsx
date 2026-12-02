@@ -13,8 +13,10 @@ import {
   type Point3,
   type RotationMatrix3,
 } from "../ros/types";
-import { DEMO_ROTATION_MATRIX, IDENTITY_ROTATION_MATRIX } from "../ros/frames";
+import { DEMO_ROTATION_MATRIX, DOWNWARD_ROTATION_MATRIX, IDENTITY_ROTATION_MATRIX } from "../ros/frames";
 import { pcaSectionFromDebug } from "../ros/pcaGeometry";
+import TriangleHeightPanel from "./TriangleHeightPanel";
+import { virtualContactsFromDebug } from "../ros/virtualContacts";
 
 const EXPECTED_JOINTS = new Set(
   Array.from({ length: 5 }, (_, fingerIndex) =>
@@ -30,11 +32,6 @@ const UPWARD_ROTATION_MATRIX: RotationMatrix3 = [
   0, 0, -1,
   0, 1, 0,
   1, 0, 0,
-];
-const DOWNWARD_ROTATION_MATRIX: RotationMatrix3 = [
-  0, 0, 1,
-  0, 1, 0,
-  -1, 0, 0,
 ];
 const MODEL_PACKAGE = "dg5f_s_description";
 const MODEL_ROOT = "robot/dg5f_s_description";
@@ -56,7 +53,6 @@ interface HandScene3DProps {
   controlsReady: boolean;
   onRotationMatrix: (value: number[]) => boolean;
   onCompensationMode: (value: number) => boolean;
-  onSphereCenterHand: (center: Point3) => boolean;
   onPose: (value: number) => boolean;
   onGrasp: (value: number) => boolean;
   onContinuousRotation: (enable: boolean) => boolean;
@@ -69,6 +65,7 @@ interface DebugOverlay {
   virtualCentroid: THREE.Mesh<THREE.OctahedronGeometry, THREE.MeshBasicMaterial>;
   estimatedSection: THREE.LineLoop;
   estimatedCenter: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>;
+  virtualContacts: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>[];
 }
 
 function assetUrl(path: string): string {
@@ -85,10 +82,6 @@ function isFinitePoint(point: Point3 | undefined): point is Point3 {
       && Number.isFinite(point.y)
       && Number.isFinite(point.z),
   );
-}
-
-function millimeters(value: number): string {
-  return `${(value * 1000).toFixed(1)} mm`;
 }
 
 function applyJointState(robot: URDFRobot, state: JointStateMessage | null): number {
@@ -147,7 +140,7 @@ function createDebugOverlay(): DebugOverlay {
 
   const estimatedSection = new THREE.LineLoop(
     new THREE.BufferGeometry().setFromPoints(Array.from({ length: 96 }, () => new THREE.Vector3())),
-    new THREE.LineBasicMaterial({ color: 0x7c3aed, depthTest: false }),
+    new THREE.LineBasicMaterial({ color: 0x7c3aed, depthTest: true }),
   );
   estimatedSection.name = "debug-pca-uv-section";
   estimatedSection.visible = false;
@@ -162,12 +155,20 @@ function createDebugOverlay(): DebugOverlay {
   estimatedCenter.renderOrder = 10;
   group.add(estimatedCenter);
 
+  const virtualContacts = FINGER_COLORS.map(color => {
+    const marker = new THREE.Mesh(new THREE.SphereGeometry(.002, 12, 8),
+      new THREE.MeshBasicMaterial({ color, depthTest: true }));
+    marker.visible = false;
+    group.add(marker);
+    return marker;
+  });
   return {
     forces,
     geometricCentroid,
     virtualCentroid,
     estimatedSection,
     estimatedCenter,
+    virtualContacts,
   };
 }
 
@@ -242,6 +243,7 @@ function createWorldAxes(): THREE.Group {
 
 function addOverlayToFrame(frame: THREE.Group, overlay: DebugOverlay) {
   overlay.forces.forEach((arrow) => frame.add(arrow));
+  overlay.virtualContacts.forEach(marker => frame.add(marker));
   frame.add(
     overlay.geometricCentroid,
     overlay.virtualCentroid,
@@ -256,9 +258,16 @@ function updateDebugOverlay(
   forceScaleMillimeters: number,
   worldOrientationAvailable: boolean,
   presentationMode = false,
+  contactDebug: GraspDebugMessage | null = null,
 ): void {
   const frameMatches = debug?.header.frame_id === "link_base";
   const showWorldOverlay = frameMatches && worldOrientationAvailable;
+
+  overlay.virtualContacts.forEach((marker, index) => {
+    const point = contactDebug?.fingertip_positions[index];
+    marker.visible = showWorldOverlay && isFinitePoint(point);
+    if (point && marker.visible) marker.position.set(point.x, point.y, point.z);
+  });
 
   overlay.forces.forEach((arrow, index) => {
     const point = debug?.fingertip_positions[index];
@@ -356,7 +365,6 @@ export function HandScene3D({
   controlsReady,
   onRotationMatrix,
   onCompensationMode,
-  onSphereCenterHand,
   onPose,
   onGrasp,
   onContinuousRotation,
@@ -371,6 +379,8 @@ export function HandScene3D({
   const latestJointState = useRef(jointState);
   const latestDebug = useRef(debug);
   const latestHandToWorldRotation = useRef(handToWorldRotation);
+  const contacts = useMemo(() => virtualContactsFromDebug(debug, jointState, handSide), [debug, jointState, handSide]);
+  const latestContacts = useRef(contacts);
   const latestForceScale = useRef(16);
   const presentationModeRef = useRef(false);
   const renderRef = useRef<() => void>(() => undefined);
@@ -406,9 +416,7 @@ export function HandScene3D({
   useEffect(() => {
     presentationModeRef.current = presentationMode;
     const scene = sceneRef.current;
-    const grid = scene?.getObjectByName("world-grid");
     const axes = scene?.getObjectByName("world-axes");
-    if (grid) grid.visible = !presentationMode;
     if (axes) axes.visible = !presentationMode;
     const overlay = overlayRef.current;
     if (overlay) {
@@ -418,6 +426,7 @@ export function HandScene3D({
         latestForceScale.current,
         true,
         presentationMode,
+        latestContacts.current?.debug ?? null,
       );
     }
     renderRef.current();
@@ -443,6 +452,7 @@ export function HandScene3D({
         latestForceScale.current,
         true,
         presentationModeRef.current,
+        latestContacts.current?.debug ?? null,
       );
     }
     renderRef.current();
@@ -450,6 +460,7 @@ export function HandScene3D({
 
   useEffect(() => {
     latestDebug.current = debug;
+    latestContacts.current = contacts;
     latestForceScale.current = forceScale;
     const overlay = overlayRef.current;
     if (!overlay) return;
@@ -459,14 +470,10 @@ export function HandScene3D({
       forceScale,
       true,
       presentationModeRef.current,
+      latestContacts.current?.debug ?? null,
     );
-    // Existing blind motion still consumes its sphere center; PCA is display-only.
-    if (debug?.header.frame_id === "link_base"
-      && debug.sphere_center_valid && isFinitePoint(debug.sphere_center)) {
-      onSphereCenterHand(debug.sphere_center);
-    }
     renderRef.current();
-  }, [debug, forceScale, onSphereCenterHand]);
+  }, [debug, forceScale, contacts]);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -516,17 +523,6 @@ export function HandScene3D({
     fillLight.position.set(-0.4, 0.3, -0.5);
     scene.add(fillLight);
 
-    const grid = new THREE.GridHelper(0.42, 21, 0x90a7af, 0xcbd5d9);
-    grid.name = "world-grid";
-    grid.visible = !presentationModeRef.current;
-    grid.position.y = -0.012;
-    const gridMaterials = Array.isArray(grid.material) ? grid.material : [grid.material];
-    gridMaterials.forEach((material) => {
-      material.transparent = true;
-      material.opacity = 0.32;
-    });
-    scene.add(grid);
-
     // ROS uses Z-up while Three.js uses Y-up. The outer group performs only
     // that display conversion. World axes stay fixed in this group; the hand
     // and all link_base debug geometry rotate below it by R_hand_to_world.
@@ -553,6 +549,7 @@ export function HandScene3D({
       latestForceScale.current,
       true,
       presentationModeRef.current,
+      latestContacts.current?.debug ?? null,
     );
 
     const render = () => renderer.render(scene, camera);
@@ -749,6 +746,7 @@ export function HandScene3D({
           latestForceScale.current,
           true,
           presentationModeRef.current,
+          latestContacts.current?.debug ?? null,
         );
         render();
       },
@@ -782,7 +780,6 @@ export function HandScene3D({
 
   const frameMatches = !debug || debug.header.frame_id === "link_base";
   const live = viewer.status === "ready" && mappedJointCount === EXPECTED_JOINTS.size;
-  const section = pcaSectionFromDebug(debug);
   const continuousRotationActive = (
     (debug?.controller_phase?.startsWith("continuous_") === true
       || debug?.controller_phase?.startsWith("blind_") === true)
@@ -918,17 +915,6 @@ export function HandScene3D({
           ))}
         </div>
 
-        <div className={`pca-position-overlay ${section ? "live" : "waiting"}`}>
-          <span>PCA + CONTACT FIT · GRASP UV · 5F</span>
-          <div><b>CENTER X</b><strong>{section ? millimeters(section.center.x) : "—"}</strong></div>
-          <div><b>CENTER Y</b><strong>{section ? millimeters(section.center.y) : "—"}</strong></div>
-          <div><b>CENTER Z</b><strong>{section ? millimeters(section.center.z) : "—"}</strong></div>
-          <div><b>FITTED SPAN 2a / 2b</b><strong>{section ? `${millimeters(2 * section.major)} / ${millimeters(2 * section.minor)}` : "—"}</strong></div>
-          <div><b>MAJOR AXIS · HAND XYZ</b><strong>{section?.orientationValid ? [section.axisU.x, section.axisU.y, section.axisU.z].map((v) => v.toFixed(2)).join(", ") : "—"}</strong></div>
-          <div><b>CONTACT FIT RMS</b><strong>{section ? millimeters(section.fitRms) : "—"}</strong></div>
-          <span>{section ? "UV contact fit · tip Ø10 mm · approximate dimensions" : "Waiting for a valid 5F contact fit"}</span>
-        </div>
-
         {presentationMode && (
           <>
             <button
@@ -999,6 +985,8 @@ export function HandScene3D({
           )}
         </div>
 
+        <TriangleHeightPanel key={handSide} debug={debug} live={live}
+          canCapture={live && controlsReady && !debug?.teaching_mode} />
         <div className="scene-help">Drag: rotate · Wheel: zoom · Right drag: pan</div>
       </div>
 

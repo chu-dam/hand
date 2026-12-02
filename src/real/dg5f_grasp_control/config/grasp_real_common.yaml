@@ -17,6 +17,12 @@ grasp_real:
     debug_topic: /dg5f_grasp_control/debug
     debug_frame_id: link_base
     debug_publish_hz: 20.0
+    surface_feedback_enabled: true
+    surface_feedback_target_slope: 0.13
+    surface_feedback_positive_mm: 15.0
+    surface_feedback_negative_mm: 17.0
+    surface_feedback_max_offset_m: 0.004
+    surface_feedback_sample_sec: 0.05
 
     dt: 0.005
     hand_limit: 7.5
@@ -102,6 +108,10 @@ grasp_real:
     ellipse_rotation_max_deg: 45.0
     ellipse_rotation_fit_period_sec: 0.05
     ellipse_rotation_observation_sec: 1.5
+    # FK grasp-reference hold; this is not a measurement of the object center.
+    ellipse_rotation_center_kp: 80.0
+    ellipse_rotation_center_kd: 2.0
+    ellipse_rotation_center_force_limit: 2.0
 
     rotation_palm_normal_x: -1.0
     rotation_palm_normal_y: 0.0

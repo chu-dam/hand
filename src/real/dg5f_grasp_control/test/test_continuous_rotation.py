@@ -8,10 +8,10 @@ from dg5f_grasp_control.grasp_controller import (
     BLIND_POSE_ROTATION_MIDDLE_KP_SCALE,
     BLIND_SEQUENCE_ROTATION_PD_INDICES,
     GraspController,
-    _estimate_sphere_from_contacts,
 )
 from dg5f_grasp_control.hand_model import FINGER_JOINT_INDEX
 from dg5f_grasp_control.kinematics import set_hand_side, tip_position
+from dg5f_grasp_control.ellipse_estimation import fit_ellipse_section
 from dg5f_grasp_control.mujoco_gravity import MujocoGravityCompensator
 from dg5f_grasp_control.poses import (
     RIGHT_HAND_BLIND_GRASP_INITIAL_POSE,
@@ -24,7 +24,16 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
     def setUp(self):
         set_hand_side("right")
 
+    def seed_pinky_center(self, controller):
+        if controller.blind_pinky_reference_center is None:
+            controller.sync_joint_state(RIGHT_HAND_BLIND_GRASP_INITIAL_POSE)
+            points = np.array([tip_position(controller.hand_q, i) for i in range(1, 6)])
+            section = fit_ellipse_section(points)
+            self.assertIsNotNone(section)
+            controller.blind_pinky_reference_center = section.center.copy()
+
     def finish_blind_motion(self, controller, fingers, now):
+        starting_phase = controller.continuous_rotation_phase
         indices = np.concatenate([
             np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
             for finger in fingers
@@ -34,28 +43,38 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         controller.hand_qdot[indices] = 0.0
         controller._process_continuous_rotation(now + 0.001)
         controller._process_continuous_rotation(now + 0.082)
+        phase = controller.continuous_rotation_phase
+        if phase == starting_phase and phase in ("blind_pinky_regrasp", "blind_reverse_pinky_regrasp"):
+            for sample_time in np.arange(now+.132, now+.433, .05):
+                controller._process_continuous_rotation(float(sample_time))
+                if controller.continuous_rotation_phase != phase:
+                    break
 
-    def test_out_of_range_sphere_hand_x_returns_to_blind_pre_rotation(self):
-        for sphere_x in (0.0837876, 0.1146891):
-            controller = GraspController(
-                RuntimeConfig(hand_side="right"),
-                log=None,
-            )
-            controller.apply_pose_type(6, now=1.0)
-            self.assertTrue(controller.start_continuous_rotation(now=2.0))
-            controller.blind_sphere_sampled_hand_x = sphere_x
-
-            controller.step(np.zeros(20), np.zeros(20), now=2.01)
-
-            self.assertFalse(controller.continuous_rotation_active)
-            self.assertEqual(controller.state, "PRE_GRASP_POSE")
-            self.assertEqual(controller.pose_type, 6)
+    def test_full_forward_and_reverse_cycles_need_only_joint_state(self):
+        for direction in (1, -1):
+            controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
+            controller.apply_pose_type(6, 1.)
+            controller.sync_joint_state(RIGHT_HAND_BLIND_GRASP_INITIAL_POSE)
+            self.assertTrue(controller.start_continuous_rotation(2.))
+            if direction < 0:
+                controller.request_blind_direction_change()
+            phases = set()
+            for now in np.arange(2.01, 7., .05):
+                controller._process_continuous_rotation(float(now))
+                phases.add(controller.continuous_rotation_phase)
+            for name in ("middle", "index_ring", "thumb", "pinky"):
+                self.assertIn("blind_" + name + "_release", phases)
+                regrasp = "blind_reverse_pinky_regrasp" if name == "pinky" and direction < 0 else "blind_" + name + "_regrasp"
+                self.assertIn(regrasp, phases)
+            self.assertIn("blind_pose_rotation", phases)
+            self.assertIn("blind_pose_alignment", phases)
+            self.assertTrue(controller.continuous_rotation_active)
+            self.assertFalse(hasattr(controller, "sphere_estimator"))
 
     def test_joint_angles_no_longer_trigger_ball_drop(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
         controller.apply_pose_type(6, now=1.0)
         self.assertTrue(controller.start_continuous_rotation(now=2.0))
-        controller.blind_sphere_sampled_hand_x = 0.100
         q = np.zeros(20)
         for finger in (2, 3, 4):
             q[int(FINGER_JOINT_INDEX[finger][1])] = np.deg2rad(90.0)
@@ -87,20 +106,6 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         j4 = np.array([FINGER_JOINT_INDEX[finger][3] for finger in (2, 3, 4)])
         self.assertTrue(np.all(np.isnan(output.inactive_pd_target[j4])))
         np.testing.assert_allclose(output.tau[j4], output.grasp_tau[j4])
-
-    def test_restart_clears_stale_ball_drop_height(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.apply_pose_type(6, now=1.0)
-        self.assertTrue(controller.start_continuous_rotation(now=2.0))
-        controller.blind_sphere_sampled_hand_x = 0.08
-        controller.step(np.zeros(20), np.zeros(20), now=2.01)
-        self.assertFalse(controller.continuous_rotation_active)
-
-        self.assertTrue(controller.start_continuous_rotation(now=3.0))
-        self.assertIsNone(controller.blind_sphere_sampled_hand_x)
-        controller.step(np.zeros(20), np.zeros(20), now=3.01)
-
-        self.assertTrue(controller.continuous_rotation_active)
 
     def test_right_urdf_fused_tactile_tips_produce_contact_points(self):
         model_path = (
@@ -156,105 +161,6 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         np.testing.assert_allclose(controller.tactile_contacts[4], 0.0)
         self.assertEqual(len(controller.tactile_sample_queues[4]), 0)
 
-    def test_sphere_estimate_recovers_known_center(self):
-        center = np.array([0.08, -0.01, 0.12])
-        radius = 0.0455
-        directions = np.array([
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [-1.0, -1.0, -1.0],
-        ])
-        directions /= np.linalg.norm(directions, axis=1, keepdims=True)
-
-        estimate = _estimate_sphere_from_contacts(
-            center + radius * directions,
-            radius,
-        )
-
-        self.assertIsNotNone(estimate)
-        estimated_center, fit_error = estimate
-        np.testing.assert_allclose(estimated_center, center, atol=1e-12)
-        self.assertAlmostEqual(fit_error, 0.0, places=12)
-
-    def test_sphere_estimate_accepts_three_contact_points(self):
-        center = np.array([0.08, -0.01, 0.12])
-        radius = 0.0375
-
-        estimated_center, fit_error = _estimate_sphere_from_contacts(
-            center + radius * np.eye(3), radius
-        )
-
-        np.testing.assert_allclose(estimated_center, center, atol=1e-12)
-        self.assertAlmostEqual(fit_error, 0.0, places=12)
-
-    def test_sphere_estimate_approximates_non_intersecting_contact_spheres(self):
-        center = np.array([0.08, -0.01, 0.12])
-        radius = 0.0375
-        directions = np.array([
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [-1.0, -1.0, -1.0],
-        ])
-        directions /= np.linalg.norm(directions, axis=1, keepdims=True)
-        points = center + radius * directions
-        points[0, 0] += 0.001
-
-        estimated_center, fit_error = _estimate_sphere_from_contacts(points, radius)
-
-        self.assertLess(np.linalg.norm(estimated_center - center), 0.002)
-        self.assertGreater(fit_error, 0.0)
-
-    def test_normal_4f_updates_75mm_sphere_from_tactile_fk_points(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.set_blind_use_tactile_estimation(True)
-        controller.apply_grasp_type(4, now=1.0)
-        center = np.array([0.08, -0.01, 0.12])
-        radius = 0.0375
-        normals = {
-            1: np.array([1.0, 0.0, 0.0]),
-            2: np.array([0.0, 1.0, 0.0]),
-            3: np.array([0.0, 0.0, 1.0]),
-            4: np.array([-1.0, 0.0, 0.0]),
-            5: np.array([0.0, -1.0, 0.0]),
-        }
-        controller.set_tactile_contact_geometry_provider(
-            lambda _q, finger, _x, _y: (
-                center - radius * normals[finger],
-                normals[finger],
-            )
-        )
-        contacts = np.ones((5, 5), dtype=np.float64)
-        for _ in range(5):
-            controller.set_tactile_contacts(contacts)
-
-        controller.step(
-            np.zeros(20),
-            np.zeros(20),
-            now=1.01,
-        )
-
-        self.assertTrue(controller.blind_sphere_estimate_valid)
-        np.testing.assert_allclose(controller.blind_sphere_center, center)
-        self.assertAlmostEqual(controller.blind_sphere_effective_radius_m, 0.0375)
-
-    def test_sphere_skip_reason_is_logged_without_spam(self):
-        logs = []
-        controller = GraspController(
-            RuntimeConfig(hand_side="right"),
-            log=logs.append,
-        )
-        controller.set_blind_use_tactile_estimation(True)
-
-        controller.step(np.zeros(20), np.zeros(20), now=1.0)
-        controller.step(np.zeros(20), np.zeros(20), now=1.1)
-        controller.step(np.zeros(20), np.zeros(20), now=2.1)
-
-        sphere_logs = [line for line in logs if line.startswith("[BLIND_SPHERE]")]
-        self.assertEqual(len(sphere_logs), 2)
-        self.assertIn("state=NORMAL_POSE", sphere_logs[0])
-        self.assertIn("estimate_fingers=2/3", sphere_logs[0])
     def make_controller(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
         controller.apply_pose_type(5, now=1.0)
@@ -331,13 +237,7 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         controller.start_continuous_rotation(now=2.0)
 
         controller._process_continuous_rotation(2.501)
-        self.assertEqual(
-            controller.continuous_rotation_phase,
-            "blind_forward_sphere_estimate",
-        )
-        for x in (0.0974, 0.0975, 0.0973, 0.0976, 0.0972):
-            controller.set_ui_sphere_center_hand([x, 0.0, 0.05])
-        controller._process_continuous_rotation(3.002)
+        self.assertEqual(controller.continuous_rotation_phase, "blind_middle_release")
 
         middle = np.asarray(FINGER_JOINT_INDEX[3], dtype=int)
         target = controller.continuous_rotation_pose_target
@@ -345,11 +245,11 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         self.assertEqual(controller.continuous_rotation_phase, "blind_middle_release")
         self.assertTrue(np.all(np.isfinite(target[middle])))
 
-        self.finish_blind_motion(controller, (3,), 3.003)
+        self.finish_blind_motion(controller, (3,), 2.502)
         self.assertEqual(controller.use_fingers, [1, 2, 3, 4, 5])
         self.assertEqual(controller.continuous_rotation_phase, "blind_middle_regrasp")
 
-        self.finish_blind_motion(controller, (3,), 3.184)
+        self.finish_blind_motion(controller, (3,), 2.585)
         self.assertEqual(controller.use_fingers, [1, 3, 5])
         self.assertEqual(controller.continuous_rotation_phase, "blind_index_ring_release")
 
@@ -357,14 +257,16 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         measured = initial.copy()
         measured[pinky[1:]] = [1.21, 0.91, 0.37]
         controller.sync_joint_state(measured)
+        self.seed_pinky_center(controller)
         controller._start_blind_pinky_release(4.0)
         target = controller.continuous_rotation_pose_target
         self.assertEqual(controller.use_fingers, [1, 2, 3, 4])
         self.assertEqual(controller.continuous_rotation_phase, "blind_pinky_release")
-        np.testing.assert_allclose(
-            target[pinky],
-            measured[pinky] + np.deg2rad([-5.0, 0.0, -5.0, 0.0]),
-        )
+        trial = measured.copy()
+        trial[pinky] = target[pinky]
+        displacement = tip_position(trial, 5) - tip_position(measured, 5)
+        self.assertAlmostEqual(np.linalg.norm(displacement), .010, delta=.0005)
+        self.assertGreater(np.dot(displacement, tip_position(measured, 5) - controller.blind_pinky_reference_center), 0.)
 
         self.finish_blind_motion(controller, (5,), 4.001)
         self.assertEqual(controller.use_fingers, [1, 2, 4])
@@ -404,6 +306,7 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         controller.sync_joint_state(RIGHT_HAND_BLIND_GRASP_INITIAL_POSE)
         controller.start_continuous_rotation(now=2.0)
 
+        self.seed_pinky_center(controller)
         controller._start_blind_pinky_release(now=2.5)
         controller.request_blind_direction_change()
         controller._process_continuous_rotation(2.55)
@@ -423,7 +326,7 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
             "blind_index_ring_release",
         )
 
-    def test_direction_change_defers_center_estimate_until_reverse_cycle_end(self):
+    def test_direction_change_does_not_insert_estimation_phases(self):
         for initial_direction in (1, -1):
             controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
             controller.apply_pose_type(6, now=1.0)
@@ -441,6 +344,7 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
         controller.apply_pose_type(6, now=1.0)
         controller.start_continuous_rotation(now=2.0)
+        self.seed_pinky_center(controller)
         controller._start_blind_pinky_release(now=2.1)
         controller._start_blind_pose_rotation(2.2)
 
@@ -470,6 +374,7 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
 
     def test_blind_direction_change_after_regrasp_repeats_same_group(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
+        controller.sync_joint_state(RIGHT_HAND_BLIND_GRASP_INITIAL_POSE)
         controller.apply_pose_type(6, now=1.0)
         controller.start_continuous_rotation(now=2.0)
         controller.continuous_rotation_pose_target = (
@@ -483,29 +388,16 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         self.assertEqual(controller.continuous_rotation_phase, "blind_pinky_release")
         self.assertEqual(controller.blind_rotation_direction, -1)
 
-    def test_reverse_estimates_between_pinky_regrasp_and_thumb_release(self):
+    def test_reverse_pinky_regrasp_advances_directly_to_thumb_release(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
+        controller.sync_joint_state(RIGHT_HAND_BLIND_GRASP_INITIAL_POSE)
         controller.continuous_rotation_active = True
         controller.blind_rotation_direction = -1
         controller.continuous_rotation_pose_target = np.zeros(20)
-        controller._start_blind_regrasp(3, now=2.0)
-
-        self.assertEqual(
-            controller.continuous_rotation_phase,
-            "blind_reverse_pinky_regrasp",
-        )
+        controller._start_blind_regrasp(3, now=2.)
         self.finish_blind_motion(controller, (5,), 2.001)
-        self.assertEqual(controller.continuous_rotation_phase, "blind_reverse_sphere_estimate")
-        for x in (0.0966, 0.0970, 0.0974, 0.0968, 0.0972):
-            controller.set_ui_sphere_center_hand([x, 0.0, 0.05])
-        controller._process_continuous_rotation(2.084)
-        controller._process_continuous_rotation(2.165)
-
-        self.assertFalse(controller.blind_thumb_lift_pending)
-        self.assertAlmostEqual(controller.blind_sphere_sampled_hand_x, 0.097)
         self.assertEqual(controller.continuous_rotation_phase, "blind_thumb_release")
-
-        controller._start_blind_regrasp(0, now=3.0)
+        controller._start_blind_regrasp(0, now=3.)
         self.finish_blind_motion(controller, (3,), 3.001)
         self.assertEqual(controller.continuous_rotation_phase, "blind_pinky_release")
 
@@ -540,48 +432,29 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
                     measured[indices[1:4]] + np.deg2rad(delta_deg),
                 )
 
-    def test_forward_j1_release_scales_with_estimated_diameter(self):
+    def test_j1_release_uses_configured_angle_without_shape_estimation(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        measured = np.linspace(-0.4, 0.4, 20)
-        controller.sync_joint_state(measured)
-        for diameter_mm, expected_deg in (
-            (45.0, 8.0),
-            (55.0, 8.0),
-            (65.0, 13.5),
-            (75.0, 19.0),
-            (85.0, 19.0),
-        ):
-            controller.sphere_estimator.radius = diameter_mm / 2000.0
-            self.assertAlmostEqual(
-                controller._blind_finger_j1_release_deg(), expected_deg
-            )
+        q = np.linspace(-.4, .4, 20)
+        controller.sync_joint_state(q)
+        for direction in (-1, 1):
+            controller.blind_rotation_direction = direction
             for finger in (2, 3, 4):
-                indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
-                target = controller._blind_release_target(finger)
-                self.assertAlmostEqual(
-                    target[0],
-                    measured[indices[0]] - np.deg2rad(
-                        0.6 * expected_deg if finger == 4 else expected_deg
-                    ),
-                )
+                idx = FINGER_JOINT_INDEX[finger][0]
+                degrees = (-11.4 if finger == 4 else -19.) if direction > 0 else (13.3 if finger == 2 else 19.)
+                self.assertAlmostEqual(controller._blind_release_target(finger)[0] - q[idx], np.deg2rad(degrees))
 
-    def test_reverse_index_j1_moves_seventy_percent_of_ring(self):
+    def test_tactile_points_remain_available_without_object_shape_model(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        measured = np.linspace(-0.4, 0.4, 20)
-        controller.sync_joint_state(measured)
-        controller.blind_rotation_direction = -1
-        for diameter_mm, release_deg in ((55.0, 8.0), (65.0, 13.5), (75.0, 19.0)):
-            controller.sphere_estimator.radius = diameter_mm / 2000.0
-            index = np.asarray(FINGER_JOINT_INDEX[2], dtype=int)
-            ring = np.asarray(FINGER_JOINT_INDEX[4], dtype=int)
-            index_target = controller._blind_release_target(2)
-            ring_target = controller._blind_release_target(4)
-            self.assertAlmostEqual(
-                index_target[0] - measured[index[0]], np.deg2rad(0.7 * release_deg)
-            )
-            self.assertAlmostEqual(
-                ring_target[0] - measured[ring[0]], np.deg2rad(release_deg)
-            )
+        controller.set_blind_use_tactile_feedback(True)
+        controller.apply_grasp_type(4, 1.)
+        points = {i: np.array([.1, i * .01, .02]) for i in (1, 2, 3, 4)}
+        controller.set_tactile_contact_geometry_provider(lambda q, i, x, y: (points[i], np.array([1., 0., 0.])))
+        for _ in range(5):
+            controller.set_tactile_contacts(np.ones((5, 5)))
+        controller._update_tactile_contact_points()
+        self.assertEqual(set(controller.tactile_contact_points), set(points))
+        for i in points:
+            np.testing.assert_allclose(controller.tactile_contact_points[i], points[i])
 
     def test_reverse_thumb_release_uses_supplied_target(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
@@ -627,40 +500,6 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         controller._start_blind_regrasp(2, now=2.2)
         self.assertEqual(controller.use_fingers, [1, 2, 3, 4, 5])
 
-    def test_reverse_pinky_release_offsets_current_grasp_without_snapshot(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.blind_rotation_direction = -1
-        pinky = np.asarray(FINGER_JOINT_INDEX[5], dtype=int)
-        measured = np.zeros(20)
-        measured[pinky] = [0.61, 1.22, 0.93, 0.38]
-        controller.sync_joint_state(measured)
-
-        controller._start_blind_pinky_release(now=2.0)
-        target = controller.continuous_rotation_pose_target[pinky]
-
-        np.testing.assert_allclose(
-            target,
-            measured[pinky] + np.deg2rad([-5.0, 0.0, -5.0, 0.0]),
-        )
-
-    def test_forward_pinky_release_offsets_saved_initial_grasp(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        pinky = np.asarray(FINGER_JOINT_INDEX[5], dtype=int)
-        measured = np.zeros(20)
-        measured[pinky] = [0.70, 1.22, 0.93, 0.38]
-        controller.sync_joint_state(measured)
-        initial_grasp = measured.copy()
-        initial_grasp[pinky] = [0.68, 1.27, 0.98, 0.91]
-        controller.blind_initial_sphere_q = initial_grasp
-
-        controller._start_blind_pinky_release(now=2.0)
-        target = controller.continuous_rotation_pose_target[pinky]
-
-        np.testing.assert_allclose(
-            target,
-            initial_grasp[pinky] + np.deg2rad([-5.0, 0.0, -5.0, 0.0]),
-        )
-
     def test_pinky_regrasp_uses_blind_grasp_without_pose_pd(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
         controller.continuous_rotation_active = True
@@ -678,10 +517,11 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         middle = np.asarray(FINGER_JOINT_INDEX[3], dtype=int)
         self.assertTrue(np.all(np.isnan(output.inactive_pd_target[middle])))
         self.assertTrue(np.any(np.abs(output.grasp_tau[middle]) > 0.0))
+        controller.sync_joint_state(RIGHT_HAND_BLIND_GRASP_INITIAL_POSE)
         self.finish_blind_motion(controller, (5,), 2.201)
         self.assertEqual(
             controller.continuous_rotation_phase,
-            "blind_forward_sphere_estimate",
+            "blind_middle_release",
         )
 
     def test_reverse_pose_rotation_uses_supplied_non_pinky_target(self):
@@ -699,6 +539,7 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         controller.apply_pose_type(6, now=1.0)
         controller.start_continuous_rotation(now=2.0)
         controller.blind_rotation_direction = -1
+        self.seed_pinky_center(controller)
         controller._start_blind_pinky_release(now=3.0)
         controller._process_continuous_rotation(3.501)
 
@@ -718,245 +559,16 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
             RIGHT_HAND_BLIND_GRASP_REVERSE_ROTATION_POSE[controlled],
         )
 
-    def test_low_world_sphere_z_uses_direction_specific_thumb_lift_once(self):
-        expected_by_direction = {
-            1: [0.1136, -1.6558, -np.deg2rad(4.0), -np.deg2rad(4.0)],
-            -1: [0.3506, -1.3271, -np.deg2rad(4.0), -np.deg2rad(4.0)],
-        }
-        for direction, expected in expected_by_direction.items():
-            controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-            controller.set_blind_use_tactile_estimation(True)
-            controller.apply_pose_type(6, now=1.0)
-            controller.start_continuous_rotation(now=2.0)
-            controller.blind_rotation_direction = direction
-            controller.blind_thumb_lift_pending = True
-            controller._start_blind_thumb_release(3.0)
-
-            thumb = np.asarray(FINGER_JOINT_INDEX[1], dtype=int)
-            np.testing.assert_allclose(
-                controller.continuous_rotation_pose_target[thumb], expected
-            )
-            self.assertFalse(controller.blind_thumb_lift_pending)
-            self.assertEqual(controller.continuous_rotation_phase, "blind_thumb_release")
-
-    def test_forward_sphere_estimate_uses_hand_x_directly(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.apply_pose_type(6, now=1.0)
-        controller.start_continuous_rotation(now=2.0)
-        controller.continuous_rotation_pose_target = (
-            RIGHT_HAND_BLIND_GRASP_INITIAL_POSE.copy()
-        )
-        controller._start_blind_forward_sphere_estimate(now=2.1)
-        first_samples = (0.0970, 0.0974, 0.0978, 0.0972, 0.0976)
-        for x in first_samples:
-            controller.set_ui_sphere_center_hand([x, 0.0, 0.05])
-        controller._process_continuous_rotation(2.601)
-        self.assertFalse(controller.blind_thumb_lift_pending)
-        self.assertAlmostEqual(
-            controller.blind_sphere_sampled_hand_x,
-            np.mean(first_samples),
-        )
-
-        controller._start_blind_forward_sphere_estimate(now=3.0)
-        for x in (0.0966, 0.0970, 0.0974, 0.0968, 0.0972):
-            controller.set_ui_sphere_center_hand([x, 0.0, 0.05])
-        controller._process_continuous_rotation(3.501)
-        self.assertFalse(controller.blind_thumb_lift_pending)
-        self.assertAlmostEqual(
-            controller.blind_sphere_sampled_hand_x,
-            0.097,
-        )
-
-    def test_thumb_release_runs_fk_from_current_j3_j4_minus_four_degrees(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.blind_reverse_base_q = np.zeros(20)
-        thumb = np.asarray(FINGER_JOINT_INDEX[1], dtype=int)
-        measured = np.zeros(20)
-        measured[thumb[2:4]] = [0.31, 0.72]
-        controller.sync_joint_state(measured)
-        controller.blind_sphere_hand_x_samples = [0.095]
-        self.assertTrue(controller._finish_blind_sphere_sampling())
-        base_target = controller._blind_thumb_release_target()
-        base_target[2:4] = measured[thumb[2:4]] - np.deg2rad(4.0)
-        q = np.zeros(20)
-        q[thumb] = base_target
-        base_tip = tip_position(q, 1)
-
-        controller._start_blind_thumb_release(now=1.0)
-        target = controller.continuous_rotation_pose_target[thumb]
-        q[thumb] = target
-        adjusted_tip = tip_position(q, 1)
-
-        self.assertEqual(target[0], base_target[0])
-        self.assertAlmostEqual(adjusted_tip[0], base_tip[0] - 0.004, delta=5e-4)
-        np.testing.assert_allclose(adjusted_tip[1:], base_tip[1:], atol=5e-4)
-        self.assertEqual(controller.continuous_rotation_phase, "blind_thumb_release")
-
-    def test_fk_target_x_drops_one_mm_when_local_x_faces_world_down(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        upward = np.array([[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
-        downward = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
-
-        controller.set_rotation_hand_to_world(upward)
-        self.assertAlmostEqual(controller._blind_fk_sphere_target_hand_x(), 0.100)
-        controller.set_rotation_hand_to_world(downward)
-        self.assertAlmostEqual(controller._blind_fk_sphere_target_hand_x(), 0.099)
-
-    def test_fk_target_x_interpolates_from_ball_diameter(self):
-        controller = GraspController(
-            RuntimeConfig(
-                hand_side="right",
-                blind_fk_sphere_target_hand_x_m=0.097,
-                blind_fk_downward_target_x_offset_m=-0.001,
-                blind_fk_reverse_target_x_offset_m=0.001,
-            ),
-            log=None,
-        )
-        for diameter_mm, target_x in (
-            (55.0, 0.099),
-            (65.0, 0.098),
-            (75.0, 0.097),
-        ):
-            controller.sphere_estimator.radius = diameter_mm / 2000.0
-            self.assertAlmostEqual(
-                controller._blind_fk_sphere_target_hand_x(), target_x
-            )
-
-        controller.blind_rotation_direction = -1
-        for diameter_mm, target_x in (
-            (55.0, 0.100),
-            (65.0, 0.099),
-            (75.0, 0.098),
-        ):
-            controller.sphere_estimator.radius = diameter_mm / 2000.0
-            self.assertAlmostEqual(
-                controller._blind_fk_sphere_target_hand_x(), target_x
-            )
-
-    def test_pre_rotation_experiment_uses_same_target_height(self):
-        controller = GraspController(
-            RuntimeConfig(
-                hand_side="right",
-                blind_fk_sphere_target_hand_x_m=0.097,
-            ),
-            log=None,
-        )
-        controller.apply_pose_type(5, now=1.0)
-        controller.pre_rotation_sphere_estimator.radius = 0.075 / 2.0
-        self.assertAlmostEqual(
-            controller._blind_fk_sphere_target_hand_x(),
-            0.097,
-        )
-
-        controller.apply_pose_type(6, now=2.0)
-        controller.sphere_estimator.radius = 0.075 / 2.0
-        self.assertAlmostEqual(
-            controller._blind_fk_sphere_target_hand_x(),
-            0.097,
-        )
-
-    def test_fk_height_offset_applies_to_index_and_ring_releases(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.blind_reverse_base_q = np.zeros(20)
-        controller.sync_joint_state(RIGHT_HAND_BLIND_GRASP_INITIAL_POSE)
-        controller.blind_sphere_sampled_hand_x = 0.095
-        base_targets = {
-            finger: controller._blind_release_target(finger)
-            for finger in (2, 4)
-        }
-
-        middle = np.asarray(FINGER_JOINT_INDEX[3], dtype=int)
-        controller._start_blind_index_ring_release(now=2.0)
-        adjusted_targets = {}
-        for finger in (2, 4):
-            indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
-            adjusted_targets[finger] = (
-                controller.continuous_rotation_pose_target[indices].copy()
-            )
-
-        for finger in (2, 4):
-            indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
-            q = np.zeros(20)
-            q[indices] = base_targets[finger]
-            base_tip = tip_position(q, finger)
-            q[indices] = adjusted_targets[finger]
-            adjusted_tip = tip_position(q, finger)
-            np.testing.assert_allclose(
-                adjusted_tip[1:],
-                base_tip[1:],
-                atol=5e-4,
-            )
-            self.assertAlmostEqual(
-                adjusted_tip[0],
-                base_tip[0] - 0.004,
-                delta=5e-4,
-            )
-
-        controller._start_blind_pinky_release(now=3.0)
-        np.testing.assert_allclose(
-            controller.continuous_rotation_pose_target[middle],
-            RIGHT_HAND_BLIND_GRASP_INITIAL_POSE[middle],
-        )
-
-    def test_fk_height_offset_uses_maximum_reachable_distance(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.sync_joint_state(RIGHT_HAND_BLIND_GRASP_INITIAL_POSE)
-        controller.blind_sphere_sampled_hand_x = 0.110
-
-        for finger in (1, 2, 4):
-            base = (
-                controller._blind_thumb_release_target()
-                if finger == 1
-                else controller._blind_release_target(finger)
-            )
-            adjusted = (
-                controller._blind_fk_thumb_release_target()
-                if finger == 1
-                else controller._blind_fk_release_target(finger, base)
-            )
-            indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
-            base_q = np.zeros(20)
-            adjusted_q = np.zeros(20)
-            base_q[indices] = base
-            adjusted_q[indices] = adjusted
-            base_tip = tip_position(base_q, finger)
-            adjusted_tip = tip_position(adjusted_q, finger)
-
-            self.assertAlmostEqual(
-                adjusted_tip[0] - base_tip[0], 0.004, delta=5e-4
-            )
-            np.testing.assert_allclose(
-                adjusted_tip[1:], base_tip[1:], atol=5e-4
-            )
-
-    def test_middle_release_ignores_fk_height(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.sync_joint_state(RIGHT_HAND_BLIND_GRASP_INITIAL_POSE)
-        controller.blind_sphere_sampled_hand_x = 0.0945
-        middle = np.asarray(FINGER_JOINT_INDEX[3], dtype=int)
-        base_target = controller._blind_release_target(3)
-
-        controller._start_blind_middle_release(now=2.0)
-
-        np.testing.assert_allclose(
-            controller.continuous_rotation_pose_target[middle],
-            base_target,
-        )
-
-    def test_fk_thumb_ik_clamps_invalid_j1_target_to_urdf_limit(self):
-        controller = GraspController(
-            RuntimeConfig(hand_side="right", blind_thumb_j1_target_rad=1.0),
-            log=None,
-        )
-        controller.blind_sphere_sampled_hand_x = 0.095
-
-        target = controller._blind_fk_thumb_release_target()
-
-        self.assertEqual(target[0], 0.9250245036)
+    def test_thumb_release_clamps_invalid_j1_target_to_urdf_limit(self):
+        controller = GraspController(RuntimeConfig(hand_side="right", blind_thumb_j1_target_rad=1.), log=None)
+        controller._start_blind_thumb_release(1.)
+        idx = FINGER_JOINT_INDEX[1][0]
+        self.assertEqual(controller.continuous_rotation_pose_target[idx], .9250245036)
 
     def test_blind_release_advances_after_joint_velocity_stays_low(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
         controller.continuous_rotation_active = True
+        self.seed_pinky_center(controller)
         controller._start_blind_pinky_release(now=1.0)
         pinky = np.asarray(FINGER_JOINT_INDEX[5], dtype=int)
 
@@ -971,27 +583,21 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
 
         self.assertEqual(controller.continuous_rotation_phase, "blind_pose_rotation")
 
-    def test_regrasp_advances_after_eighty_percent_speed_drop(self):
+    def test_regrasp_advances_after_eighty_percent_speed_drop_without_shape_model(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
         thumb = np.asarray(FINGER_JOINT_INDEX[1], dtype=int)
-        controller._set_continuous_rotation_phase("blind_thumb_regrasp", 1.0)
-        controller.hand_qdot[thumb] = 0.2
-        self.assertFalse(controller._blind_motion_ready(1.01, (1,), 1.0))
-        controller.hand_qdot[thumb] = 0.039
-        self.assertFalse(controller._blind_motion_ready(1.09, (1,), 1.0))
+        controller._set_continuous_rotation_phase("blind_thumb_regrasp", 1.)
+        controller.hand_qdot[thumb] = .2
+        self.assertFalse(controller._blind_motion_ready(1.01, (1,), 1.))
+        controller.hand_qdot[thumb] = .039
+        self.assertTrue(controller._blind_motion_ready(1.09, (1,), 1.))
 
-        controller.blind_sphere_sampled_hand_x = 0.097
-        controller._set_continuous_rotation_phase("blind_thumb_regrasp", 2.0)
-        controller.hand_qdot[thumb] = 0.2
-        self.assertFalse(controller._blind_motion_ready(2.01, (1,), 1.0))
-        controller.hand_qdot[thumb] = 0.039
-        self.assertTrue(controller._blind_motion_ready(2.09, (1,), 1.0))
-
-    def test_forward_estimate_waits_for_ninety_five_percent_speed_drop(self):
+    def test_pinky_regrasp_waits_for_ninety_five_percent_speed_drop(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
+        controller.sync_joint_state(RIGHT_HAND_BLIND_GRASP_INITIAL_POSE)
+        controller.apply_grasp_type(5, 1.9)
         controller.continuous_rotation_active = True
         controller.continuous_rotation_pose_target = np.zeros(20)
-        controller.blind_sphere_sampled_hand_x = 0.097
         controller._set_continuous_rotation_phase("blind_pinky_regrasp", 2.0)
         fingers = np.concatenate([
             FINGER_JOINT_INDEX[3],
@@ -1006,9 +612,14 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
 
         controller.hand_qdot[fingers] = 0.009
         controller._process_continuous_rotation(2.091)
+        self.assertEqual(controller.continuous_rotation_phase, "blind_pinky_regrasp")
+        for sample_time in np.arange(2.141, 2.342, .05):
+            controller._process_continuous_rotation(float(sample_time))
+            if controller.continuous_rotation_phase != "blind_pinky_regrasp":
+                break
         self.assertEqual(
             controller.continuous_rotation_phase,
-            "blind_forward_sphere_estimate",
+            "blind_middle_release",
         )
 
     def test_pose_rotation_aligns_all_four_fingers_before_pinky_regrasp(self):
@@ -1054,33 +665,23 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
             * controller.continuous_rotation_pose_target[middle],
         )
 
-    def test_pose_rotation_uses_first_five_finger_sphere_joint_snapshot(self):
+    def test_rotation_captures_first_settled_five_finger_pose_without_shape_model(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.apply_pose_type(6, now=1.0)
-        controller.apply_grasp_type(5, now=1.1)
-        captured = RIGHT_HAND_BLIND_GRASP_INITIAL_POSE + np.linspace(-0.02, 0.02, 20)
-        controller.sphere_estimator.radius = 0.0325
-        controller.sphere_estimator.initial_center = np.array([0.1, 0.0, 0.08])
-        controller.step(captured, np.zeros(20), now=1.2)
-        np.testing.assert_allclose(controller.blind_initial_sphere_q, captured)
-
-        controller.step(captured + 0.1, np.zeros(20), now=1.3)
-        np.testing.assert_allclose(controller.blind_initial_sphere_q, captured)
-
+        controller.apply_pose_type(6, 1.)
+        controller.start_continuous_rotation(2.)
+        captured = RIGHT_HAND_BLIND_GRASP_INITIAL_POSE + np.linspace(-.02, .02, 20)
+        controller.sync_joint_state(captured)
+        controller._process_continuous_rotation(2.501)
+        self.assertEqual(controller.continuous_rotation_phase, "blind_middle_release")
+        np.testing.assert_allclose(controller.blind_initial_grasp_q, captured)
+        controller.sync_joint_state(captured + .1)
         controller.continuous_rotation_pose_target = np.zeros(20)
-        controller._start_blind_pose_rotation(now=1.4)
-        controlled = BLIND_SEQUENCE_ROTATION_PD_INDICES
-        output = controller.step(captured, np.zeros(20), now=1.41)
-        np.testing.assert_allclose(
-            output.inactive_pd_target[controlled], captured[controlled]
-        )
-
-        controller._start_blind_pose_alignment(now=1.5)
-        output = controller.step(captured, np.zeros(20), now=1.51)
-        np.testing.assert_allclose(output.inactive_pd_target[:16], captured[:16])
-
-        controller.apply_grasp_type(5, now=2.0)
-        self.assertIsNone(controller.blind_initial_sphere_q)
+        controller._start_blind_pose_rotation(3.)
+        np.testing.assert_allclose(controller.continuous_rotation_pose_target[BLIND_SEQUENCE_ROTATION_PD_INDICES], captured[BLIND_SEQUENCE_ROTATION_PD_INDICES])
+        controller._start_blind_pose_alignment(3.1)
+        np.testing.assert_allclose(controller.continuous_rotation_pose_target[:16], captured[:16])
+        controller.apply_grasp_type(5, 4.)
+        self.assertIsNone(controller.blind_initial_grasp_q)
 
     def test_first_forward_thumb_regrasp_captures_reverse_base_pose(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
@@ -1098,95 +699,9 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         controller.blind_rotation_direction = -1
         np.testing.assert_allclose(controller._blind_rotation_pose_target(), captured)
 
-    def test_first_forward_release_skips_x_feedback_until_reverse_base_exists(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.sync_joint_state(RIGHT_HAND_BLIND_GRASP_INITIAL_POSE)
-        controller.blind_sphere_sampled_hand_x = 0.095
-        expected = {
-            finger: controller._blind_release_target(finger)
-            for finger in (2, 4)
-        }
-
-        controller._start_blind_index_ring_release(now=1.0)
-
-        for finger in (2, 4):
-            indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
-            np.testing.assert_allclose(
-                controller.continuous_rotation_pose_target[indices],
-                expected[finger],
-            )
-
-    def test_reverse_estimate_advances_after_five_stable_centers(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.continuous_rotation_active = True
-        controller.blind_rotation_direction = -1
-        controller.continuous_rotation_pose_target = np.zeros(20)
-        controller._start_blind_regrasp(3, now=2.0)
-        fingers = np.concatenate([
-            FINGER_JOINT_INDEX[3],
-            FINGER_JOINT_INDEX[5],
-        ])
-        controller.hand_qdot[fingers] = 0.2
-        controller._process_continuous_rotation(2.01)
-        controller.hand_qdot[fingers] = 0.011
-        controller._process_continuous_rotation(2.09)
-        self.assertEqual(
-            controller.continuous_rotation_phase,
-            "blind_reverse_pinky_regrasp",
-        )
-
-        controller.hand_qdot[fingers] = 0.009
-        controller._process_continuous_rotation(2.091)
-        self.assertEqual(
-            controller.continuous_rotation_phase,
-            "blind_reverse_sphere_estimate",
-        )
-        centers = (
-            [0.0500, 0.0000, 0.1360],
-            [0.0505, 0.0002, 0.1365],
-            [0.0498, -0.0003, 0.1358],
-            [0.0502, 0.0001, 0.1362],
-            [0.0499, -0.0001, 0.1359],
-        )
-        for center in centers[:4]:
-            controller.set_ui_sphere_center_hand(center)
-
-        controller._process_continuous_rotation(2.092)
-        self.assertEqual(
-            controller.continuous_rotation_phase,
-            "blind_reverse_sphere_estimate",
-        )
-
-        controller.set_ui_sphere_center_hand(centers[4])
-        controller._process_continuous_rotation(2.173)
-
-        self.assertEqual(controller.continuous_rotation_phase, "blind_thumb_release")
-
-    def test_reverse_estimate_clears_samples_after_pinky_regrasp(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.continuous_rotation_active = True
-        controller.blind_rotation_direction = -1
-        controller.continuous_rotation_pose_target = np.zeros(20)
-        controller.blind_sphere_sampled_hand_x = 0.093
-
-        controller._start_blind_regrasp(3, now=2.0)
-
-        self.assertEqual(
-            controller.continuous_rotation_phase,
-            "blind_reverse_pinky_regrasp",
-        )
-        self.assertEqual(controller.blind_sphere_sampled_hand_x, 0.093)
-
-        self.finish_blind_motion(controller, (5,), 2.001)
-        self.assertEqual(
-            controller.continuous_rotation_phase,
-            "blind_reverse_sphere_estimate",
-        )
-        self.assertIsNone(controller.blind_sphere_sampled_hand_x)
-
     def test_one_thumb_missed_rotation_uses_thumb_down_pose(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.set_blind_use_tactile_estimation(True)
+        controller.set_blind_use_tactile_feedback(True)
         controller.apply_pose_type(6, now=1.0)
         controller.start_continuous_rotation(now=2.0)
         no_contacts = np.zeros((5, 5))
@@ -1195,7 +710,6 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         controller.set_tactile_contacts(no_contacts)
         controller._set_continuous_rotation_phase("blind_pinky_regrasp", 3.3)
 
-        controller.blind_thumb_lift_pending = False
         controller._start_blind_thumb_release(now=5.0)
         thumb = np.asarray(FINGER_JOINT_INDEX[1], dtype=int)
         np.testing.assert_allclose(
@@ -1209,9 +723,9 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
             [0.3368, -1.3441, -np.deg2rad(4.0), -np.deg2rad(4.0)],
         )
 
-    def test_fk_estimation_mode_ignores_missing_thumb_tactile(self):
+    def test_default_mode_ignores_missing_thumb_tactile(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        self.assertFalse(controller.blind_use_tactile_estimation)
+        self.assertFalse(controller.blind_use_tactile_feedback)
         controller.apply_pose_type(6, now=1.0)
         controller.start_continuous_rotation(now=2.0)
 
@@ -1229,7 +743,7 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
 
     def test_any_thumb_contact_during_rotation_resets_missed_count(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.set_blind_use_tactile_estimation(True)
+        controller.set_blind_use_tactile_feedback(True)
         controller.blind_thumb_missed_rotation_count = 1
         controller._set_continuous_rotation_phase("blind_pose_rotation", 1.0)
         controller.set_tactile_contacts(np.zeros((5, 5)))

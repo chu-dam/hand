@@ -6,23 +6,17 @@ uint8[] finger_ids
 uint8[] active_finger_ids
 geometry_msgs/Point[] fingertip_positions
 
+# Cached 5F virtual-contact slope used for the next blind regrasp X IK.
+bool surface_feedback_valid
+bool surface_feedback_final_valid
+float64 surface_feedback_slope
+float64 surface_feedback_offset_m
+float64[] surface_feedback_applied_m
+bool[] surface_feedback_applied_valid
+string surface_feedback_ik_status
+
 geometry_msgs/Point geometric_centroid
 geometry_msgs/Point virtual_centroid
-
-# Latest 75 mm sphere estimate from four or more tactile FK contact points.
-bool blind_sphere_estimate_valid
-geometry_msgs/Point blind_sphere_center
-float64 blind_sphere_effective_radius_m
-float64 blind_sphere_fit_rms_error_m
-
-# Initial 5F FK radius lock and fixed-radius center reconstruction.
-# Radius <= 0 means not locked; center_valid marks a fresh center.
-float64 sphere_radius_m
-float64 sphere_fit_rms_m
-geometry_msgs/Point sphere_center
-bool sphere_center_valid
-float64 sphere_target_hand_x_m
-string sphere_estimation_state
 
 # Relative rotation about the configured palm-normal axis. The current angle
 # is estimated from the fingertip contact constellation, not an object sensor.

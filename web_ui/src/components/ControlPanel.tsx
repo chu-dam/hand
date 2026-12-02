@@ -591,7 +591,7 @@ export function ControlPanel({
               </div>
             </div>
             <p className="rotation-sign-hint">
-              ±45° · Right-hand rule about the UV normal facing hand +X · ellipse center pivot
+              ±45° · UV normal facing hand +X · fixed pivot + FK grasp-position hold
             </p>
             <div className={`rotation-debug-grid ${rotationPhase !== "idle" ? "ready" : "idle"}`}>
               <div>
@@ -616,7 +616,7 @@ export function ControlPanel({
             <div className="rotation-action-row">
               <p className="rotation-stage-note">
                 {rotationPhase === "rotating"
-                  ? `ROTATING · ${rotationPair} UV angle feedback + tangential force on active fingers.`
+                  ? `ROTATING · ${rotationPair} UV angle · balanced moment + FK grasp-position hold.`
                   : rotationPhase === "rotation_reached"
                     ? "REACHED · 손끝 기준 허용오차 이내(기본 ±1°) · 회전력 제거"
                     : rotationPhase === "rotation_timeout"
@@ -625,7 +625,7 @@ export function ControlPanel({
                         ? "ERROR · rotation force was removed because the contact geometry is invalid."
                         : rotationPhase === "force_balance_error"
                           ? "FORCE BALANCE ERROR · select the grasp type again before rotating."
-                        : `Feedback uses ${rotationPair} in the start UV plane. Middle is preferred; index is used if middle is inactive.`}
+                        : `회전 시작 위치를 FK 기준으로 유지합니다. 각도: ${rotationPair} · 구름/미끄럼 시 실제 물체 위치와 차이가 날 수 있습니다.`}
               </p>
               <button
                 className="apply-button rotation-prepare-button"

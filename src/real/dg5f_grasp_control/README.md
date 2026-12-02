@@ -107,6 +107,26 @@ at pre-grasp, and ENV does not use this avoidance path.
 
 ## Relative rotation command
 
+The former sphere diameter/center estimator, its debug fields and UI feedback
+topics have been removed. Blind continuous rotation captures the first settled
+5F joint pose directly, then advances between release/regrasp phases without
+shape-estimation waits. J1 release uses the configured fixed magnitude and
+existing direction ratios; no radius interpolation, sphere-height IK correction
+or sphere-height stop is applied. Tactile contact-point reporting and optional
+missed-thumb-contact feedback remain independent of object shape.
+
+Pinky release caches the PCA ellipse center at each settled 5F grasp. At release,
+the current and pre-rotation FK endpoints define a line; the sign is chosen so
+its dot product with `(current_tip - cached_center)` is nonnegative. The target
+is `current_tip + blind_pinky_release_distance_m * outward_direction` (10 mm by
+default). One bounded J1..J4 IK solve, initialized from the current grasp, supplies
+the joint PD endpoint. Position residual must be at most 0.5 mm. There is no
+Cartesian path interpolation or repeated IK during motion. Missing references,
+coincident endpoints and unreachable targets re-engage 5F and latch
+`blind_pinky_release_error`; the ordinary velocity/time transition is otherwise
+unchanged. The cached center is a contact-layout proxy, and the endpoint rule
+does not guarantee collision-free motion or actual contact release.
+
 The web Rotation button and the real/simulation angle-topic adapters now use
 **2F..5F thumb-pair rotation**. The command is a signed relative angle, limited by
 `ellipse_rotation_max_deg` (default 45 degrees). A valid command-time rotation
@@ -125,18 +145,22 @@ define the fixed rotation axis for this command. The normal faces hand +X;
 when perpendicular to +X, its largest component is made positive. A positive
 angle follows the right-hand rule about this normal (not the legacy -X axis).
 
-All active fingers, including the thumb, receive an added tangential force:
+All active fingers, including the thumb, receive a balanced rotation wrench.
+The previous tangential rule sets the requested axial moment; a minimum-norm
+allocation removes its unintended net force:
 
 ```text
 e = theta_reference - theta_thumb_pair
 t_i = normalize(n0 × (Pi - C0))
-Fr_i = clip((Kp * e - Kd * omega_thumb_pair) / max(norm(Pi - C0), radius_min), ±force_limit) * t_i
-Ftotal_i = Fordinary_grasp_i + Fr_i
+Fr_raw_i = (Kp * e - Kd * omega_thumb_pair) / max(norm(Pi - C0), radius_min) * t_i
+M = sum(dot(cross(Pi - C0, Fr_raw_i), n0))
+sum(Fr_i) = 0; sum(cross(Pi - C0, Fr_i)) = M * n0
+Ftotal_i = Fordinary_grasp_i + Fr_i + Fhold_i
 tau = existing limited Jacobian-transpose force mapping
 ```
 
 `ellipse_rotation_kp` defaults to 0.4 (N·m per radian per finger), giving about
-0.87 N per finger at a 5-degree error and 40 mm contact radius before clipping
+0.87 N per finger at a 5-degree error and 40 mm contact radius before allocation
 when angular velocity is zero.
 `ellipse_rotation_kd` defaults to 0.05 (N·m·s per radian per finger).
 It opposes the measured thumb-pair vector angular velocity, including during reference
@@ -152,9 +176,28 @@ D rotation forces are removed immediately and do not resume for that command.
 Ordinary grasp force stays active. Commands already within 1 degree can finish
 without moving. Timeout and invalid-feedback shutdown remain fallbacks.
 
-The ordinary
-grasp, collision handling, gravity/friction compensation and torque limits
-remain active. There is no additional ellipse-center position hold. The
+The ordinary grasp, collision handling, gravity/friction compensation and torque limits
+remain active. The command-start fingertip mean is rotated around the frozen
+pivot using the observed thumb-pair angle. Its difference from the current
+fingertip mean is the **FK grasp-reference displacement**, not an independently
+observed object center. This compensates for the mean moving during a rigid
+rotation of an asymmetric contact layout. Both observations use the same
+worker snapshot and timestamp, at the existing angle-sampling rate.
+The corrective net force is `-Kcenter * displacement - Dcenter * velocity`;
+velocity uses `relative_rotation_velocity_alpha` filtering. Defaults are
+`ellipse_rotation_center_kp=80 N/m`, `ellipse_rotation_center_kd=2 N s/m`, and
+`ellipse_rotation_center_force_limit=2 N` (net force). Its allocated contact
+forces have zero moment about the frozen pivot when geometry permits.
+Two contacts cannot independently control all torque axes; in that case the
+allocation preserves net force and the commanded-axis moment, while off-axis
+moments can remain. The combined rotation/hold forces are scaled together to
+the per-contact `relative_rotation_force_limit`, preserving their balance.
+Displacement above `relative_rotation_position_error_limit_m` (default 25 mm),
+invalid data, timeout or completion removes both additions. No position hold
+persists after the rotation command ends. Rolling/slip can bias this proxy;
+the controller does not guarantee a fixed true object center. Joint torque
+saturation, friction and contact loss can also change the achieved wrench.
+The
 existing reference ramp, rotation timeout (1 second), force and radius limits
 are reused; hardware gain YAML files can override the ramp.
 

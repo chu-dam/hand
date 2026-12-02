@@ -15,37 +15,25 @@ FINGER_IDS = [1, 2, 3, 4, 5]
 
 
 class GraspDebugTest(unittest.TestCase):
-    def test_debug_uses_pre_rotation_five_point_estimator(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.apply_pose_type(5, now=1.0)
-        output = controller.step(np.zeros(20), np.zeros(20), now=1.1)
-        sphere = controller.pre_rotation_sphere_estimator
-        sphere.radius = 0.0275
-        sphere.rms = 0.0004
-        sphere.center = np.array([0.1, 0.0, 0.08])
-        sphere.last_center = sphere.center.copy()
-        sphere.state = "tracking"
-
-        message = build_grasp_debug_message(
-            controller=controller,
-            q=np.zeros(20),
-            output=output,
-            controller_torques=output.tau,
-            commanded_efforts=output.tau,
-            stamp=Time(),
-            frame_id="link_base",
-        )
-
-        self.assertAlmostEqual(message.sphere_radius_m, 0.0275)
-        self.assertTrue(message.sphere_center_valid)
-        np.testing.assert_allclose(
-            [
-                message.sphere_center.x,
-                message.sphere_center.y,
-                message.sphere_center.z,
-            ],
-            sphere.center,
-        )
+    def test_surface_feedback_reports_cached_slope_and_applied_mm(self):
+        controller = GraspController(RuntimeConfig(), log=None)
+        self.addCleanup(controller.close)
+        controller.surface_feedback_slope = .03
+        controller.surface_feedback_final_valid = True
+        controller.surface_feedback_offset_m = -.0017
+        controller.surface_feedback_applied_m[1] = -.0016
+        controller.surface_feedback_applied_valid[1] = True
+        controller.surface_feedback_ik_status = "finger_2: PARTIAL"
+        message = build_grasp_debug_message(controller=controller, q=np.zeros(20), output=None,
+                                            controller_torques=np.zeros(20), commanded_efforts=np.zeros(20),
+                                            stamp=Time(), frame_id="link_base")
+        self.assertTrue(message.surface_feedback_valid)
+        self.assertTrue(message.surface_feedback_final_valid)
+        self.assertAlmostEqual(message.surface_feedback_slope, .03)
+        self.assertAlmostEqual(message.surface_feedback_offset_m, -.0017)
+        self.assertAlmostEqual(message.surface_feedback_applied_m[1], -.0016)
+        self.assertTrue(message.surface_feedback_applied_valid[1])
+        self.assertEqual(message.surface_feedback_ik_status, "finger_2: PARTIAL")
 
     def test_policy_force_decomposition_preserves_reference_torque(self):
         q = np.linspace(-0.15, 0.2, 20)
@@ -117,27 +105,8 @@ class GraspDebugTest(unittest.TestCase):
         self.assertEqual(message.pose_type, 1)
         self.assertFalse(message.teaching_mode)
         self.assertEqual(message.controller_state, "GROPED_GRASP")
-        self.assertFalse(message.blind_sphere_estimate_valid)
-        self.assertEqual(message.sphere_radius_m, 0.0)
-        self.assertFalse(message.sphere_center_valid)
-        self.assertEqual(
-            message.sphere_target_hand_x_m,
-            controller._blind_fk_sphere_target_hand_x(),
-        )
-        np.testing.assert_array_equal(
-            [message.sphere_center.x, message.sphere_center.y, message.sphere_center.z],
-            np.zeros(3),
-        )
-        self.assertEqual(message.sphere_estimation_state, "radius_pending")
-
-        np.testing.assert_allclose(
-            [
-                message.total_forces[4].x,
-                message.total_forces[4].y,
-                message.total_forces[4].z,
-            ],
-            np.zeros(3),
-        )
+        self.assertFalse(hasattr(message, "sphere_center"))
+        self.assertFalse(hasattr(message, "sphere_radius_m"))
 
     def test_debug_message_reports_active_relative_rotation(self):
         q = np.linspace(-0.05, 0.1, 20)

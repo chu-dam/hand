@@ -13,7 +13,7 @@ def set_hand_side(side):
     _params = friction_params_left if side == "left" else friction_params_right
 
 
-def calc_friction(qdot, scale=1.0, tanh_k=17.0, limit=1.0):
+def calc_friction(qdot, scale=1.0, tanh_k=25.0, limit=1.0):
     qdot = np.asarray(qdot, dtype=np.float64)
     tau = (
         _params.HAND_FRIC_COULOMB_SCALE

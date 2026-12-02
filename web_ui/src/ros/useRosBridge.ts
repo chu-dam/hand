@@ -3,7 +3,7 @@ import { Ros, Topic } from "roslib";
 
 import {
   decodeRotationMatrix,
-  DEMO_ROTATION_MATRIX,
+  DOWNWARD_ROTATION_MATRIX,
   IDENTITY_ROTATION_MATRIX,
 } from "./frames";
 import type {
@@ -33,8 +33,6 @@ function topicsForHand(side: HandSide) {
     jointRotationTest: `${prefix}/joint_rotation_test_cmd`,
     blindDirectionToggle: `${prefix}/blind_direction_toggle`,
     relativeTranslation: `${prefix}/relative_translation_cmd`,
-    sphereCenterHand: `${prefix}/ui_sphere_center_hand`,
-    sphereEstimateStatus: `${prefix}/ui_sphere_estimate_status`,
   };
 }
 
@@ -64,8 +62,6 @@ interface Publishers {
   continuousRotation: CommandTopic | null;
   jointRotationTest: CommandTopic | null;
   blindDirectionToggle: CommandTopic | null;
-  sphereCenterHand: CommandTopic | null;
-  sphereEstimateStatus: CommandTopic | null;
   relativeTranslation: RelativeTranslationTopic | null;
 }
 
@@ -80,8 +76,6 @@ const EMPTY_PUBLISHERS: Publishers = {
   continuousRotation: null,
   jointRotationTest: null,
   blindDirectionToggle: null,
-  sphereCenterHand: null,
-  sphereEstimateStatus: null,
   relativeTranslation: null,
 };
 
@@ -108,7 +102,7 @@ export function useRosBridge(url: string, handSide: HandSide) {
   const [jointState, setJointState] = useState<JointStateMessage | null>(null);
   const [debug, setDebug] = useState<GraspDebugMessage | null>(null);
   const [handToWorldRotation, setHandToWorldRotation] = useState<RotationMatrix3>(
-    handSide === "right" ? DEMO_ROTATION_MATRIX : IDENTITY_ROTATION_MATRIX,
+    handSide === "right" ? DOWNWARD_ROTATION_MATRIX : IDENTITY_ROTATION_MATRIX,
   );
   const [lastJointAt, setLastJointAt] = useState<number | null>(null);
   const [lastDebugAt, setLastDebugAt] = useState<number | null>(null);
@@ -130,7 +124,7 @@ export function useRosBridge(url: string, handSide: HandSide) {
       setJointState(null);
       setDebug(null);
       setHandToWorldRotation(
-        handSide === "right" ? DEMO_ROTATION_MATRIX : IDENTITY_ROTATION_MATRIX,
+        handSide === "right" ? DOWNWARD_ROTATION_MATRIX : IDENTITY_ROTATION_MATRIX,
       );
       setLastJointAt(null);
       setLastDebugAt(null);
@@ -188,8 +182,6 @@ export function useRosBridge(url: string, handSide: HandSide) {
       continuousRotation: commandTopic(topics.continuousRotation, "std_msgs/msg/Bool"),
       jointRotationTest: commandTopic(topics.jointRotationTest, "std_msgs/msg/Bool"),
       blindDirectionToggle: commandTopic(topics.blindDirectionToggle, "std_msgs/msg/Int32"),
-      sphereCenterHand: commandTopic(topics.sphereCenterHand, "std_msgs/msg/Float64MultiArray"),
-      sphereEstimateStatus: commandTopic(topics.sphereEstimateStatus, "std_msgs/msg/String"),
       relativeTranslation: new Topic<Vector3StampedMessage>({
         ros,
         name: topics.relativeTranslation,
@@ -232,7 +224,7 @@ export function useRosBridge(url: string, handSide: HandSide) {
       if (handSide === "right") {
         publishers.current.rotation?.publish({
           layout: { dim: [], data_offset: 0 },
-          data: [...DEMO_ROTATION_MATRIX],
+          data: [...DOWNWARD_ROTATION_MATRIX],
         });
       }
     };
@@ -323,17 +315,6 @@ export function useRosBridge(url: string, handSide: HandSide) {
     [publish],
   );
   const toggleBlindDirection = useCallback(() => publish(publishers.current.blindDirectionToggle, { data: 1 }), [publish]);
-  const setSphereCenterHand = useCallback(
-    (center: Point3) => publish(publishers.current.sphereCenterHand, {
-      layout: { dim: [], data_offset: 0 },
-      data: [center.x, center.y, center.z],
-    }),
-    [publish],
-  );
-  const reportSphereEstimateFailure = useCallback(
-    (reason: string) => publish(publishers.current.sphereEstimateStatus, { data: reason }),
-    [publish],
-  );
   const setRelativeTranslationWorld = useCallback((deltaMeters: Point3): boolean => {
     const ros = activeRos.current;
     const topic = publishers.current.relativeTranslation;
@@ -373,8 +354,6 @@ export function useRosBridge(url: string, handSide: HandSide) {
     setContinuousRotation,
     startJointRotationTest,
     toggleBlindDirection,
-    setSphereCenterHand,
-    reportSphereEstimateFailure,
     setRelativeTranslationWorld,
   };
 }

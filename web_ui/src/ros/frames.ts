@@ -15,6 +15,12 @@ export const DEMO_ROTATION_MATRIX: RotationMatrix3 = [
   0.8829, 0, 0.4695,
 ];
 
+export const DOWNWARD_ROTATION_MATRIX: RotationMatrix3 = [
+  -DEMO_ROTATION_MATRIX[0], DEMO_ROTATION_MATRIX[1], -DEMO_ROTATION_MATRIX[2],
+  -DEMO_ROTATION_MATRIX[3], DEMO_ROTATION_MATRIX[4], -DEMO_ROTATION_MATRIX[5],
+  -DEMO_ROTATION_MATRIX[6], DEMO_ROTATION_MATRIX[7], -DEMO_ROTATION_MATRIX[8],
+];
+
 export function decodeRotationMatrix(values: unknown): RotationMatrix3 | null {
   if (!Array.isArray(values) || values.length !== ROTATION_MATRIX_SIZE) return null;
 

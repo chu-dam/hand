@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, List, Optional
 
 import numpy as np
+from scipy.optimize import least_squares
 
 from dg5f_grasp_control.config import RuntimeConfig
 from dg5f_grasp_control.control_utils import pose_pd
@@ -33,8 +34,8 @@ from dg5f_grasp_control.poses import (
     RIGHT_HAND_CONTINUOUS_ROTATION_POSE,
     get_pose_type_targets,
 )
-from dg5f_grasp_control.sphere_estimation import SphereEstimator
-from dg5f_grasp_control.ellipse_estimation import fit_ellipse_section, estimate_thumb_pair_rotation, grasp_rotation_frame
+from dg5f_grasp_control.ellipse_estimation import fit_ellipse_section, estimate_thumb_pair_rotation, grasp_rotation_frame, allocate_rotation_wrench
+from dg5f_grasp_control.surface_feedback import virtual_contacts, radius_slope, slope_to_offset, regrasp_x_ik
 
 FINGER_SWITCH_VIA_THREE_DELAY = 0.5
 # Offset from the old FK reference point to the old tip interior reference,
@@ -98,9 +99,8 @@ BLIND_SEQUENCE_ALIGNMENT_PD_INDICES = np.arange(16, dtype=int)
 TACTILE_FILTER_WINDOW = 5
 TACTILE_FILTER_ALPHA = 0.4
 TACTILE_GEOMETRY_UPDATE_SEC = 0.02
-BLIND_SPHERE_LOG_PERIOD_SEC = 1.0
 BLIND_POSE_ROTATION_MIDDLE_KP_SCALE = 0.7
-BLIND_RELEASE_IK_LIMITS = {
+BLIND_RELEASE_JOINT_LIMITS = {
     1: (
         [-0.2792526803, -1.8500490071, -np.pi / 2, -np.pi / 2],
         [0.9250245036, 0.0, np.pi / 2, np.pi / 2],
@@ -117,55 +117,13 @@ BLIND_RELEASE_IK_LIMITS = {
         [-0.2094395102, 0.0, -np.pi / 2, -np.pi / 2],
         [0.8377580410, 2.2165681500, np.pi / 2, np.pi / 2],
     ),
+    5: (
+        [0.0, -0.6457718232, -np.pi / 2, -np.pi / 2],
+        [np.pi / 3, np.pi / 2, np.pi / 2, np.pi / 2],
+    ),
 }
 
 
-def _estimate_sphere_from_contacts(
-    points,
-    effective_radius_m,
-    previous_center=None,
-):
-    points = np.asarray(points, dtype=np.float64)
-    if (
-        points.ndim != 2
-        or points.shape[0] < 3
-        or points.shape[1] != 3
-        or not np.all(np.isfinite(points))
-    ):
-        return None
-    radius = float(effective_radius_m)
-    if radius <= 0.0 or not np.isfinite(radius):
-        return None
-
-    matrix = 2.0 * (points[1:] - points[0])
-    if np.linalg.matrix_rank(matrix) < 2:
-        return None
-    rhs = np.sum(points[1:] ** 2, axis=1) - np.sum(points[0] ** 2)
-    center = (
-        np.asarray(previous_center, dtype=np.float64).copy()
-        if previous_center is not None and np.all(np.isfinite(previous_center))
-        else np.linalg.lstsq(matrix, rhs, rcond=None)[0]
-    )
-    for _ in range(12):
-        offsets = center - points
-        distances = np.linalg.norm(offsets, axis=1)
-        if np.any(distances < 1e-9):
-            return None
-        residuals = distances - radius
-        step = np.linalg.lstsq(
-            offsets / distances[:, None],
-            -residuals,
-            rcond=None,
-        )[0]
-        center += step
-        if np.linalg.norm(step) < 1e-8:
-            break
-    fit_rms_error = float(
-        np.sqrt(np.mean((np.linalg.norm(points - center, axis=1) - radius) ** 2))
-    )
-    if not np.all(np.isfinite(center)) or not np.isfinite(fit_rms_error):
-        return None
-    return center, fit_rms_error
 
 
 def _copy_finger_vectors(values: Dict[int, np.ndarray]) -> Dict[int, np.ndarray]:
@@ -275,14 +233,18 @@ class GraspController:
     ):
         self.cfg = cfg
         self._log_fn = log
-        self.sphere_estimator = SphereEstimator()
-        self.pre_rotation_sphere_estimator = SphereEstimator(
-            use_five_point_center=True
-        )
         self.hand_q = np.zeros(JOINT_COUNT, dtype=np.float64)
         self.hand_qdot = np.zeros(JOINT_COUNT, dtype=np.float64)
-        self.blind_initial_sphere_q = None
+        self.blind_initial_grasp_q = None
+        self.blind_pinky_reference_center = None
         self.blind_reverse_base_q = None
+        self.surface_feedback_slope = None
+        self.surface_feedback_offset_m = 0.
+        self.surface_feedback_applied_m = np.zeros(5)
+        self.surface_feedback_ik_status = "IDLE"
+        self.surface_feedback_final_valid = False
+        self.surface_feedback_applied_valid = np.zeros(5, dtype=bool)
+        self.surface_feedback_samples = deque(maxlen=5)
         self.pose_type = 1
         self.pose_type_targets = get_pose_type_targets(cfg.hand_side)
         self.blind_release_pose_targets = {
@@ -349,6 +311,10 @@ class GraspController:
         self.ellipse_fit_executor = None
         self.ellipse_fit_future = None
         self.ellipse_fit_requested_at = None
+        self.ellipse_fit_requested_mean = None
+        self.rotation_center_error = np.zeros(3)
+        self.rotation_center_velocity = np.zeros(3)
+        self.rotation_center_hold_forces = {}
         self.continuous_rotation_active = False
         self.continuous_rotation_phase = "idle"
         self.continuous_rotation_phase_started_at = None
@@ -358,25 +324,11 @@ class GraspController:
         self.continuous_rotation_pose_target = None
         self.joint_rotation_test_active = False
         self.blind_direction_change_pending = False
-        self.blind_direction_estimate_pending = False
         self.blind_rotation_direction = 1
-        self.blind_sphere_center = np.zeros(3, dtype=np.float64)
-        self.blind_sphere_center_world = np.zeros(3, dtype=np.float64)
-        self.blind_sphere_effective_radius_m = 0.0
-        self.blind_sphere_fit_rms_error_m = 0.0
-        self.blind_sphere_estimate_valid = False
-        self.blind_sphere_last_update_at = -float("inf")
-        self.blind_sphere_last_log_at = -float("inf")
-        self.blind_sphere_last_log_key = None
-        self.blind_thumb_lift_pending = False
-        self.blind_thumb_down_pending = False
         self.blind_pose_rotation_thumb_contact_seen = False
         self.blind_thumb_missed_rotation_count = 0
-        self.blind_use_tactile_estimation = False
-        self.ui_sphere_center_hand = None
-        self.blind_sphere_hand_x_samples = []
-        self.blind_sphere_hand_samples = []
-        self.blind_sphere_sampled_hand_x = None
+        self.blind_use_tactile_feedback = False
+        self.tactile_geometry_last_update_at = -float("inf")
         self.tactile_contacts = np.zeros((5, 5), dtype=np.float64)
         self.tactile_sample_queues = [
             deque(maxlen=TACTILE_FILTER_WINDOW) for _ in range(5)
@@ -465,6 +417,10 @@ class GraspController:
             self.ellipse_fit_future.cancel()
         self.ellipse_fit_future = None
         self.ellipse_fit_requested_at = None
+        self.ellipse_fit_requested_mean = None
+        self.rotation_center_error[:] = 0.
+        self.rotation_center_velocity[:] = 0.
+        self.rotation_center_hold_forces = {}
 
     def close(self):
         self.cancel_relative_rotation()
@@ -526,97 +482,30 @@ class GraspController:
     def set_tactile_contact_geometry_provider(self, provider) -> None:
         self.tactile_contact_geometry_provider = provider
 
-    def _log_blind_sphere_status(
-        self,
-        now: float,
-        key: str,
-        message: str,
-    ) -> None:
-        if (
-            key != self.blind_sphere_last_log_key
-            or now - self.blind_sphere_last_log_at
-            >= BLIND_SPHERE_LOG_PERIOD_SEC
-        ):
-            self._log(f"[BLIND_SPHERE] {message}")
-            self.blind_sphere_last_log_key = key
-            self.blind_sphere_last_log_at = float(now)
-
     def cancel_continuous_rotation(self) -> None:
+        self.surface_feedback_final_valid = False
+        self.surface_feedback_applied_valid[:] = False
+        self.surface_feedback_samples.clear()
+        self.surface_feedback_slope = None
+        self.surface_feedback_offset_m = 0.
+        self.surface_feedback_applied_m[:] = 0.
+        self.surface_feedback_ik_status = "IDLE"
         self.continuous_rotation_active = False
         self.continuous_rotation_phase = "idle"
         self.continuous_rotation_phase_started_at = None
         self.continuous_rotation_stable_since = None
         self.continuous_rotation_group_index = 0
         self.continuous_rotation_pose_target = None
+        self.blind_pinky_reference_center = None
 
     def request_blind_direction_change(self) -> None:
         if self.continuous_rotation_active and self.pose_type in (5, 6):
             self.blind_direction_change_pending = True
 
-    def set_ui_sphere_center_hand(self, center_hand) -> None:
-        center_hand = np.asarray(center_hand, dtype=np.float64)
-        if center_hand.shape != (3,) or not np.all(np.isfinite(center_hand)):
-            return
-        self.ui_sphere_center_hand = center_hand.copy()
-        if self.continuous_rotation_phase in (
-            "blind_forward_sphere_estimate",
-            "blind_reverse_sphere_estimate",
-            "blind_direction_sphere_estimate",
-        ):
-            self.blind_sphere_hand_x_samples.append(float(center_hand[0]))
-            self.blind_sphere_hand_samples.append(center_hand)
-
-    def set_blind_use_tactile_estimation(self, enabled: bool) -> None:
-        self.blind_use_tactile_estimation = bool(enabled)
-        self.blind_thumb_down_pending = False
-        if not self.blind_use_tactile_estimation:
+    def set_blind_use_tactile_feedback(self, enabled: bool) -> None:
+        self.blind_use_tactile_feedback = bool(enabled)
+        if not self.blind_use_tactile_feedback:
             self.blind_thumb_missed_rotation_count = 0
-
-    def _finish_blind_sphere_sampling(self) -> bool:
-        if not self.blind_sphere_hand_x_samples:
-            return False
-        average_x = float(np.mean(self.blind_sphere_hand_x_samples))
-        self.blind_sphere_sampled_hand_x = average_x
-        if self.blind_use_tactile_estimation:
-            self.blind_thumb_lift_pending = average_x <= float(
-                self.cfg.blind_sphere_lift_hand_x_threshold_m
-            )
-            self.blind_thumb_down_pending = False
-        else:
-            self.blind_thumb_lift_pending = False
-            self.blind_thumb_down_pending = False
-        action = (
-            "lift"
-            if self.blind_thumb_lift_pending
-            else "down"
-            if self.blind_thumb_down_pending
-            else "adaptive" if not self.blind_use_tactile_estimation else "normal"
-        )
-        self._log(
-            "[BLIND_SPHERE] average hand X; "
-            f"x={average_x * 1000.0:.2f}mm, "
-            f"mode={'tactile' if self.blind_use_tactile_estimation else 'fk'}, "
-            f"action={action}"
-        )
-        return True
-
-    def _clear_blind_sphere_samples(self) -> None:
-        self.blind_sphere_hand_x_samples.clear()
-        self.blind_sphere_hand_samples.clear()
-        self.blind_sphere_sampled_hand_x = None
-
-    def _blind_sphere_estimate_ready(self) -> bool:
-        sample_count = max(1, int(self.cfg.blind_sphere_stable_sample_count))
-        if len(self.blind_sphere_hand_samples) < sample_count:
-            return False
-        recent = np.asarray(
-            self.blind_sphere_hand_samples[-sample_count:],
-            dtype=np.float64,
-        )
-        center = np.mean(recent, axis=0)
-        return float(np.max(np.linalg.norm(recent - center, axis=1))) <= float(
-            self.cfg.blind_sphere_stable_max_deviation_m
-        )
 
     def _blind_motion_ready(
         self,
@@ -641,8 +530,7 @@ class GraspController:
             self.cfg.blind_joint_velocity_threshold_rad_s
         )
         use_speed_drop = speed_drop_ratio is not None or (
-            self.blind_sphere_sampled_hand_x is not None
-            and self.continuous_rotation_phase.endswith("regrasp")
+            self.continuous_rotation_phase.endswith("regrasp")
         )
         if use_speed_drop:
             if speed_drop_ratio is None:
@@ -668,8 +556,9 @@ class GraspController:
         )
 
     def _set_continuous_rotation_phase(self, phase: str, now: float) -> None:
+        self.surface_feedback_samples.clear()
         if (
-            self.blind_use_tactile_estimation
+            self.blind_use_tactile_feedback
             and self.continuous_rotation_phase in (
                 "blind_pose_rotation",
                 "blind_pose_alignment",
@@ -690,34 +579,15 @@ class GraspController:
         self._reset_tactile_filters(BLIND_RELEASE_PHASE_FINGERS.get(phase, ()))
         self._log(f"[CONTINUOUS_ROTATION] phase={phase}")
 
-    def _update_blind_sphere_geometry(self, now: float) -> bool:
-        if not self.blind_use_tactile_estimation:
+    def _update_tactile_contact_points(self) -> None:
+        if not self.blind_use_tactile_feedback or self.state != "GROPED_GRASP":
             self.tactile_contact_points = {}
-            return False
-        estimate_fingers = (
-            (1, 2, 3, 4)
-            if self.continuous_rotation_phase == "blind_pinky_regrasp"
-            else tuple(self.use_fingers)
-        )
-        missing = []
-        if self.state != "GROPED_GRASP":
-            missing.append(f"state={self.state} (expected GROPED_GRASP)")
-        if len(estimate_fingers) < 3:
-            missing.append(f"estimate_fingers={len(estimate_fingers)}/3")
-        if missing:
-            self._log_blind_sphere_status(
-                now,
-                "prerequisites",
-                "skipped: " + ", ".join(missing),
-            )
-            return False
+            return
+        estimate_fingers = tuple(self.use_fingers)
         contact_points = {}
-        zero_contact_fingers = []
-        geometry_failed_fingers = []
         for finger in estimate_fingers:
             sample = self.tactile_contacts[finger - 1]
             if abs(sample[0]) <= 1e-6 and abs(sample[1]) <= 1e-6:
-                zero_contact_fingers.append(finger)
                 continue
             local = np.array(
                 [
@@ -755,64 +625,10 @@ class GraspController:
                 except Exception:
                     pose = None
                 if pose is None:
-                    geometry_failed_fingers.append(finger)
                     continue
                 link_position, link_rotation = pose
                 contact_points[finger] = link_position + link_rotation @ local
         self.tactile_contact_points = contact_points
-        if len(contact_points) < 3:
-            self._log_blind_sphere_status(
-                now,
-                "contacts",
-                "skipped: "
-                f"valid_contacts={len(contact_points)}/3, "
-                f"zero_xy_fingers={zero_contact_fingers}, "
-                f"geometry_failed_fingers={geometry_failed_fingers}",
-            )
-            return False
-        points = np.asarray(list(contact_points.values()), dtype=np.float64)
-        estimate = _estimate_sphere_from_contacts(
-            points,
-            self.cfg.blind_sphere_effective_radius_m,
-            self.blind_sphere_center if self.blind_sphere_estimate_valid else None,
-        )
-        if estimate is None:
-            self._log_blind_sphere_status(
-                now,
-                "fit_failed",
-                "fit failed: invalid or degenerate tactile contact points",
-            )
-            return False
-        center, fit_rms_error = estimate
-        if fit_rms_error > float(self.cfg.blind_sphere_fit_max_error_m):
-            self._log_blind_sphere_status(
-                now,
-                "poor_fit",
-                "approximate fit: "
-                f"rms={fit_rms_error * 1000.0:.2f}mm > "
-                f"{self.cfg.blind_sphere_fit_max_error_m * 1000.0:.2f}mm",
-            )
-        self.blind_sphere_center = center
-        self.blind_sphere_center_world = self.rotation_hand_to_world @ center
-        self.blind_sphere_effective_radius_m = float(
-            self.cfg.blind_sphere_effective_radius_m
-        )
-        self.blind_sphere_fit_rms_error_m = fit_rms_error
-        self.blind_sphere_estimate_valid = True
-        center_mm = 1000.0 * center
-        center_world_mm = 1000.0 * self.blind_sphere_center_world
-        self._log_blind_sphere_status(
-            now,
-            "ok",
-            "OK: center_mm="
-            f"[{center_mm[0]:.2f}, {center_mm[1]:.2f}, {center_mm[2]:.2f}], "
-            "world_mm="
-            f"[{center_world_mm[0]:.2f}, {center_world_mm[1]:.2f}, "
-            f"{center_world_mm[2]:.2f}], "
-            f"rms={fit_rms_error * 1000.0:.2f}mm, "
-            f"contacts={len(contact_points)}",
-        )
-        return True
 
     def _build_blind_release_pose(self, finger: int) -> np.ndarray:
         indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
@@ -826,7 +642,7 @@ class GraspController:
             ]
         elif finger in (2, 3, 4):
             target[0] -= np.deg2rad(
-                self._blind_finger_j1_release_deg()
+                float(self.cfg.blind_finger_j1_release_deg)
             )
             if finger != 2:
                 release_deg = (
@@ -839,25 +655,10 @@ class GraspController:
             target[0] -= np.deg2rad(float(self.cfg.blind_pinky_release_deg))
         return target
 
-    def _blind_finger_j1_release_deg(self) -> float:
-        radius = (
-            self.pre_rotation_sphere_estimator.radius
-            if self.pose_type == 5
-            else self.sphere_estimator.radius
-        )
-        if radius is None or not np.isfinite(radius):
-            return float(self.cfg.blind_finger_j1_release_deg)
-        diameter_mm = 2000.0 * float(radius)
-        return float(np.interp(
-            diameter_mm,
-            [55.0, 75.0],
-            [8.0, float(self.cfg.blind_finger_j1_release_deg)],
-        ))
-
     def _blind_release_target(self, finger: int) -> np.ndarray:
         indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
         target = self.hand_q[indices].copy()
-        j1_release_deg = self._blind_finger_j1_release_deg()
+        j1_release_deg = float(self.cfg.blind_finger_j1_release_deg)
         if self.blind_rotation_direction >= 0:
             target[0] -= np.deg2rad(
                 0.6 * j1_release_deg if finger == 4 else j1_release_deg
@@ -899,138 +700,18 @@ class GraspController:
             ], dtype=np.float64)
         return target
 
-    def _blind_fk_release_target(
-        self,
-        finger: int,
-        target,
-        base_tip_hand=None,
-    ) -> np.ndarray:
-        target = np.asarray(target, dtype=np.float64).copy()
-        lower, upper = (
-            np.asarray(limit, dtype=np.float64)
-            for limit in BLIND_RELEASE_IK_LIMITS[finger]
-        )
-        if not lower[0] <= target[0] <= upper[0]:
-            self._log(
-                f"[BLIND_SPHERE] finger {finger} j1 outside joint limits; "
-                "clamping"
-            )
-            target[0] = np.clip(target[0], lower[0], upper[0])
-            return target
-        sphere_x = self.blind_sphere_sampled_hand_x
-        if sphere_x is None or not np.isfinite(sphere_x):
-            return target
-
-        x_error = float(sphere_x) - self._blind_fk_sphere_target_hand_x()
-        if abs(x_error) <= float(self.cfg.blind_fk_hand_x_deadband_m):
-            return target
-        max_correction = float(self.cfg.blind_fk_hand_x_max_correction_m)
-        x_offset = float(np.clip(
-            float(self.cfg.blind_fk_hand_x_gain) * x_error,
-            -max_correction,
-            max_correction,
-        ))
-        indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
-        q = np.zeros(JOINT_COUNT, dtype=np.float64)
-        q[indices] = target
-        if base_tip_hand is None:
-            base_tip_hand = tip_position(q, finger)
-        damping_sq = 0.003 ** 2
-        moving = indices[1:] if finger == 1 else indices
-        moving_lower = lower[1:] if finger == 1 else lower
-        moving_upper = upper[1:] if finger == 1 else upper
-
-        def solve(offset):
-            trial = np.zeros(JOINT_COUNT, dtype=np.float64)
-            trial[indices] = target
-            desired_hand = base_tip_hand.copy()
-            desired_hand[0] += offset
-            for _ in range(10):
-                error = desired_hand - tip_position(trial, finger)
-                if (
-                    np.linalg.norm(error) <= 0.0005
-                    and np.all(trial[indices] >= lower)
-                    and np.all(trial[indices] <= upper)
-                ):
-                    return trial[indices].copy()
-                jacobian = tip_jacobian(trial, finger)
-                if finger == 1:
-                    jacobian = jacobian[:, 1:]
-                try:
-                    delta = jacobian.T @ np.linalg.solve(
-                        jacobian @ jacobian.T + damping_sq * np.eye(3),
-                        error,
-                    )
-                except np.linalg.LinAlgError:
-                    break
-                trial[moving] = np.clip(
-                    trial[moving] + np.clip(delta, -0.1, 0.1),
-                    moving_lower,
-                    moving_upper,
-                )
-            return None
-
-        adjusted = solve(x_offset)
-        applied_offset = x_offset
-        if adjusted is None:
-            low, high = 0.0, 1.0
-            for _ in range(10):
-                scale = 0.5 * (low + high)
-                candidate = solve(scale * x_offset)
-                if candidate is None:
-                    high = scale
-                else:
-                    low = scale
-                    adjusted = candidate
-            applied_offset = low * x_offset
-        if adjusted is None:
-            self._log(
-                f"[BLIND_SPHERE] adaptive finger {finger} IK failed; "
-                "using normal pose"
-            )
-            return target
-        j1_delta_deg = np.rad2deg(adjusted[0] - target[0])
-        self._log(
-            f"[BLIND_SPHERE] adaptive finger {finger} IK; "
-            f"sphere_x={sphere_x * 1000.0:.2f}mm, "
-            f"requested_dx={x_offset * 1000.0:.2f}mm, "
-            f"applied_dx={applied_offset * 1000.0:.2f}mm, "
-            f"j1_delta={j1_delta_deg:.2f}deg"
-        )
+    def _blind_fk_release_target(self, finger, target):
+        offset = self.surface_feedback_offset_m if self.cfg.surface_feedback_enabled else 0.
+        if abs(offset) <= 1e-12:
+            return np.asarray(target).copy()
+        lower, upper = np.asarray(BLIND_RELEASE_JOINT_LIMITS[finger], dtype=float)
+        adjusted, applied, status = regrasp_x_ik(self.hand_q, finger, target, offset, lower, upper)
+        self.surface_feedback_applied_m[finger-1] = applied
+        self.surface_feedback_applied_valid[finger-1] = True
+        self.surface_feedback_ik_status = f"finger_{finger}: {status}"
+        self._log(f"[SURFACE_X_REGRASP] slope={self.surface_feedback_slope} "
+                  f"finger={finger} requested_dx={offset*1000:.3f}mm applied_dx={applied*1000:.3f}mm status={status}")
         return adjusted
-
-    def _blind_fk_sphere_target_hand_x(self) -> float:
-        target = float(self.cfg.blind_fk_sphere_target_hand_x_m)
-        radius = (
-            self.pre_rotation_sphere_estimator.radius
-            if self.pose_type == 5
-            else self.sphere_estimator.radius
-        )
-        if radius is not None and np.isfinite(radius) and radius > 0.0:
-            target = float(np.interp(
-                2000.0 * float(radius),
-                [55.0, 75.0],
-                [0.099, target],
-            ))
-        if self.rotation_hand_to_world[2, 0] < 0.0:
-            target += float(self.cfg.blind_fk_downward_target_x_offset_m)
-        if self.blind_rotation_direction < 0:
-            target += float(self.cfg.blind_fk_reverse_target_x_offset_m)
-        return target
-
-    def _blind_fk_thumb_release_target(self, target=None) -> np.ndarray:
-        if target is None:
-            target = self._blind_thumb_release_target()
-        return self._blind_fk_release_target(1, target)
-
-    def _start_blind_forward_sphere_estimate(self, now: float) -> None:
-        self.policy = GraspPolicy(self.use_fingers, self.cfg)
-        self._reset_regular_force_balance_state()
-        self._clear_blind_sphere_samples()
-        self._set_continuous_rotation_phase(
-            "blind_forward_sphere_estimate",
-            now,
-        )
 
     def _start_blind_middle_release(self, now: float) -> None:
         self.use_fingers = [1, 2, 4, 5]
@@ -1052,117 +733,155 @@ class GraspController:
         for finger in (2, 4):
             indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
             target[indices] = self._blind_release_target(finger)
-            if (
-                not self.blind_use_tactile_estimation
-                and (
-                    self.blind_rotation_direction < 0
-                    or self.blind_reverse_base_q is not None
-                )
-            ):
-                target[indices] = self._blind_fk_release_target(
-                    finger,
-                    target[indices],
-                )
+            limits = BLIND_RELEASE_JOINT_LIMITS[finger]
+            target[indices[0]] = np.clip(target[indices[0]], limits[0][0], limits[1][0])
+            if not self.blind_use_tactile_feedback and (self.blind_rotation_direction < 0 or self.blind_reverse_base_q is not None):
+                target[indices] = self._blind_fk_release_target(finger, target[indices])
         self.continuous_rotation_pose_target = target
         self._set_continuous_rotation_phase("blind_index_ring_release", now)
 
     def _start_blind_thumb_release(self, now: float) -> None:
-        if self.blind_direction_estimate_pending:
-            self._start_blind_direction_sphere_estimate(now)
-            return
-        lift = self.blind_thumb_lift_pending
-        down = self.blind_thumb_down_pending or (
-            self.blind_use_tactile_estimation
-            and not lift
-            and self.blind_thumb_missed_rotation_count >= 1
-        )
+        down = self.blind_use_tactile_feedback and self.blind_thumb_missed_rotation_count >= 1
         self.use_fingers = [2, 5]
         self.policy = GraspPolicy(self.use_fingers, self.cfg)
         self.active_finger_count = 2
         self._reset_regular_force_balance_state()
         target = RIGHT_HAND_BLIND_GRASP_INITIAL_POSE.copy()
         thumb = np.asarray(FINGER_JOINT_INDEX[1], dtype=int)
-        target[thumb] = (
-            (
-                [
-                    self.cfg.blind_thumb_lift_j1_target_rad,
-                    self.cfg.blind_thumb_lift_j2_target_rad,
-                    self.cfg.blind_thumb_lift_j3_target_rad,
-                    self.cfg.blind_thumb_lift_j4_target_rad,
-                ]
-                if self.blind_rotation_direction >= 0
-                else [
-                    self.cfg.blind_reverse_thumb_lift_j1_target_rad,
-                    self.cfg.blind_reverse_thumb_lift_j2_target_rad,
-                    self.cfg.blind_reverse_thumb_lift_j3_target_rad,
-                    self.cfg.blind_reverse_thumb_lift_j4_target_rad,
-                ]
-            )
-            if lift
-            else self._blind_thumb_release_target()
-        )
+        target[thumb] = self._blind_thumb_release_target()
         if down:
             target[thumb] = (
-                [
-                    self.cfg.blind_thumb_missed_down_j1_target_rad,
-                    self.cfg.blind_thumb_missed_down_j2_target_rad,
-                    self.cfg.blind_thumb_missed_down_j3_target_rad,
-                    self.cfg.blind_thumb_missed_down_j4_target_rad,
-                ]
-                if self.blind_rotation_direction >= 0
-                else [
-                    self.cfg.blind_reverse_thumb_missed_down_j1_target_rad,
-                    self.cfg.blind_reverse_thumb_missed_down_j2_target_rad,
-                    self.cfg.blind_reverse_thumb_missed_down_j3_target_rad,
-                    self.cfg.blind_reverse_thumb_missed_down_j4_target_rad,
-                ]
+                [self.cfg.blind_thumb_missed_down_j1_target_rad,
+                 self.cfg.blind_thumb_missed_down_j2_target_rad,
+                 self.cfg.blind_thumb_missed_down_j3_target_rad,
+                 self.cfg.blind_thumb_missed_down_j4_target_rad]
+                if self.blind_rotation_direction >= 0 else
+                [self.cfg.blind_reverse_thumb_missed_down_j1_target_rad,
+                 self.cfg.blind_reverse_thumb_missed_down_j2_target_rad,
+                 self.cfg.blind_reverse_thumb_missed_down_j3_target_rad,
+                 self.cfg.blind_reverse_thumb_missed_down_j4_target_rad]
             )
         target[thumb[2:4]] = self.hand_q[thumb[2:4]] - np.deg2rad(4.0)
-        if (
-            not self.blind_use_tactile_estimation
-            and (
-                self.blind_rotation_direction < 0
-                or self.blind_reverse_base_q is not None
-            )
-        ):
-            target[thumb] = self._blind_fk_thumb_release_target(target[thumb])
+        limits = BLIND_RELEASE_JOINT_LIMITS[1]
+        target[thumb[0]] = np.clip(target[thumb[0]], limits[0][0], limits[1][0])
+        if not self.blind_use_tactile_feedback and (self.blind_rotation_direction < 0 or self.blind_reverse_base_q is not None):
+            target[thumb] = self._blind_fk_release_target(1, target[thumb])
         for finger in (3, 4):
             indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
             target[indices] = self.hand_q[indices]
-        if lift:
-            self.blind_thumb_lift_pending = False
-            self._log(
-                "[BLIND_SPHERE] using thumb lift release for low world Z"
-            )
-        elif down:
-            self._log(
-                "[BLIND_SPHERE] using thumb down release for high world Z"
-            )
         self.continuous_rotation_pose_target = target
         self._set_continuous_rotation_phase(
-            "blind_thumb_release"
-            if not self.blind_use_tactile_estimation or lift
-            else "blind_thumb_down",
-            now,
-        )
+            "blind_thumb_down" if self.blind_use_tactile_feedback else "blind_thumb_release", now)
+
+    def _capture_blind_pinky_center(self, *, log=True):
+        if self.state != "GROPED_GRASP" or set(self.use_fingers) != {1, 2, 3, 4, 5}:
+            return
+        points = np.array([tip_position(self.hand_q, i) for i in range(1, 6)])
+        section = fit_ellipse_section(points)
+        self.blind_pinky_reference_center = None if section is None else section.center.copy()
+        contacts = None if section is None else virtual_contacts(points, self.hand_q, section.center, self.cfg.hand_side)
+        measured_slope = radius_slope(contacts)
+        if log and not self.surface_feedback_final_valid:
+            self.surface_feedback_slope = measured_slope
+            self.surface_feedback_offset_m = slope_to_offset(measured_slope, self.cfg)
+            self.surface_feedback_applied_m[:] = 0.
+            self.surface_feedback_applied_valid[:] = False
+            self.surface_feedback_ik_status = "READY" if measured_slope is not None else "NO_VALID_SLOPE"
+            self._log(f"[SURFACE_X_CAPTURE] slope={self.surface_feedback_slope} dx={self.surface_feedback_offset_m*1000:.3f}mm")
+        return measured_slope
+
+    def _surface_slope_stable(self, now):
+        samples = self.surface_feedback_samples
+        interval = max(self.cfg.dt, self.cfg.surface_feedback_sample_sec)
+        if samples:
+            elapsed = now-samples[-1][0]
+            if elapsed < 0 or elapsed > max(.15, 3*interval):
+                samples.clear()
+            elif elapsed+1e-9 < interval:
+                return False
+        slope = self._capture_blind_pinky_center(log=False)
+        if (self.state != "GROPED_GRASP" or set(self.use_fingers) != {1, 2, 3, 4, 5}
+                or slope is None or not np.isfinite(slope)):
+            samples.clear()
+            self.surface_feedback_ik_status = "WAIT_VALID_5F_SLOPE"
+            return False
+        samples.append((float(now), float(slope)))
+        self.surface_feedback_ik_status = f"WAIT_STABLE_5F_{len(samples)}/5"
+        if len(samples) < 5:
+            return False
+        values = np.array([sample[1] for sample in samples])
+        mean = float(values.mean())
+        if np.max(np.abs(values-mean)) > .006+1e-12:
+            return False
+        self.surface_feedback_slope = mean
+        self.surface_feedback_offset_m = slope_to_offset(mean, self.cfg)
+        self.surface_feedback_final_valid = True
+        self.surface_feedback_applied_m[:] = 0.
+        self.surface_feedback_applied_valid[:] = False
+        self.surface_feedback_ik_status = "STABLE_5F"
+        self._log(f"[SURFACE_X_STABLE] slope={mean:.6f} samples=5 dx={self.surface_feedback_offset_m*1000:.3f}mm")
+        return True
+
+    def _blind_pinky_release_target(self):
+        """Solve one bounded IK target 10 mm outward along the pre/current FK line."""
+        center = self.blind_pinky_reference_center
+        distance = float(self.cfg.blind_pinky_release_distance_m)
+        if center is None or not np.all(np.isfinite(center)) or not np.isfinite(distance) or distance <= 0:
+            return None
+        q = self.hand_q.copy()
+        ids = np.asarray(FINGER_JOINT_INDEX[5], dtype=int)
+        start = q[ids].copy()
+        point = tip_position(q, 5)
+        direction = tip_position(self.pose_type_targets[5], 5) - point
+        length = float(np.linalg.norm(direction))
+        if not np.all(np.isfinite(q)) or not np.isfinite(length) or length <= 1e-6:
+            return None
+        direction /= length
+        if np.dot(point - center, direction) < 0:
+            direction = -direction
+        target = point + distance * direction
+        lower, upper = np.asarray(BLIND_RELEASE_JOINT_LIMITS[5], dtype=float)
+
+        def residual(angles):
+            trial = q.copy()
+            trial[ids] = angles
+            return np.r_[tip_position(trial, 5) - target, 0.0001 * (angles - start)]
+
+        def jacobian(angles):
+            trial = q.copy()
+            trial[ids] = angles
+            return np.vstack((tip_jacobian(trial, 5), 0.0001 * np.eye(4)))
+
+        try:
+            result = least_squares(residual, np.clip(start, lower, upper), jac=jacobian,
+                                   bounds=(lower, upper), max_nfev=80, ftol=1e-9, xtol=1e-9, gtol=1e-9)
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+        trial = q.copy()
+        trial[ids] = result.x
+        error = float(np.linalg.norm(tip_position(trial, 5) - target))
+        if not np.all(np.isfinite(result.x)) or not np.isfinite(error) or error > 0.0005:
+            return None
+        return result.x.copy(), target
 
     def _start_blind_pinky_release(self, now: float) -> None:
+        solution = self._blind_pinky_release_target()
+        if solution is None:
+            self._log("[PINKY_RELEASE] invalid 5F center/direction or unreachable IK; returning to 5F grasp")
+            self._start_blind_regrasp(3, now)
+            self._set_continuous_rotation_phase("blind_pinky_release_error", now)
+            return
+        pinky_target, tip_target = solution
         self.use_fingers = [1, 2, 3, 4]
         self.policy = GraspPolicy(self.use_fingers, self.cfg)
         self.active_finger_count = 4
         self._reset_regular_force_balance_state()
         target = RIGHT_HAND_BLIND_GRASP_INITIAL_POSE.copy()
         pinky = np.asarray(FINGER_JOINT_INDEX[5], dtype=int)
-        grasp_q = (
-            self.blind_initial_sphere_q
-            if self.blind_initial_sphere_q is not None
-            else self.hand_q
-        )
-        pinky_target = grasp_q[pinky].copy()
-        pinky_target[[0, 2]] -= np.deg2rad(5.0)
         target[pinky] = pinky_target
         self.continuous_rotation_pose_target = target
         self._set_continuous_rotation_phase("blind_pinky_release", now)
+        self._log(f"[PINKY_RELEASE] outward IK target mm={np.round(tip_target * 1000., 2).tolist()}")
 
     def _start_blind_pose_rotation(self, now: float) -> None:
         self.use_fingers = [1, 2, 4]
@@ -1183,8 +902,8 @@ class GraspController:
         self._set_continuous_rotation_phase("blind_pose_alignment", now)
 
     def _blind_rotation_pose_target(self) -> np.ndarray:
-        if self.blind_rotation_direction > 0 and self.blind_initial_sphere_q is not None:
-            return self.blind_initial_sphere_q.copy()
+        if self.blind_rotation_direction > 0 and self.blind_initial_grasp_q is not None:
+            return self.blind_initial_grasp_q.copy()
         if self.blind_rotation_direction < 0 and self.blind_reverse_base_q is not None:
             return self.blind_reverse_base_q.copy()
         return (
@@ -1196,7 +915,6 @@ class GraspController:
     def _apply_blind_direction_change(self) -> None:
         self.blind_direction_change_pending = False
         self.blind_rotation_direction *= -1
-        self.blind_direction_estimate_pending = False
         self._log(
             "[BLIND_ROTATION] direction="
             f"{'forward' if self.blind_rotation_direction > 0 else 'reverse'}"
@@ -1214,15 +932,9 @@ class GraspController:
             phase = "blind_reverse_pinky_regrasp"
         self._set_continuous_rotation_phase(phase, now)
 
-    def _start_blind_direction_sphere_estimate(self, now: float) -> None:
-        self.apply_grasp_type(5, now, internal=True)
-        self._clear_blind_sphere_samples()
-        self._set_continuous_rotation_phase(
-            "blind_direction_sphere_estimate",
-            now,
-        )
-
-    def _advance_blind_rotation(self, completed_group: int, now: float) -> None:
+    def _advance_blind_rotation(self, completed_group: int, now: float, *, capture=True) -> None:
+        if capture:
+            self._capture_blind_pinky_center()
         if self.blind_direction_change_pending:
             self._apply_blind_direction_change()
             next_group = completed_group
@@ -1302,9 +1014,6 @@ class GraspController:
             elif interrupted_phase == "blind_index_ring_release":
                 self._start_blind_index_ring_release(now)
             elif interrupted_phase in ("blind_thumb_down", "blind_thumb_release"):
-                self.blind_thumb_lift_pending = (
-                    interrupted_phase == "blind_thumb_release"
-                )
                 self._start_blind_thumb_release(now)
             elif interrupted_phase == "blind_pinky_release":
                 self._start_blind_pinky_release(now)
@@ -1323,60 +1032,17 @@ class GraspController:
                 self.cfg.blind_rotation_grasp_settle_sec,
                 self.cfg.blind_pre_estimate_speed_drop_ratio,
             ):
+                if self.blind_initial_grasp_q is None:
+                    self.blind_initial_grasp_q = self.hand_q.copy()
+                self._capture_blind_pinky_center()
+                if self.surface_feedback_slope is not None:
+                    self.surface_feedback_final_valid = True
                 if self.blind_direction_change_pending:
                     self._apply_blind_direction_change()
                 if self.blind_rotation_direction < 0:
                     self._start_blind_pinky_release(now)
                 else:
-                    self._start_blind_forward_sphere_estimate(now)
-            return
-        if self.continuous_rotation_phase == "blind_reverse_sphere_estimate":
-            timed_out = elapsed >= float(
-                self.cfg.blind_reverse_sphere_estimate_sec
-            )
-            if (
-                self._blind_motion_ready(
-                    now,
-                    range(1, 6),
-                    self.cfg.blind_reverse_sphere_estimate_sec,
-                )
-                and (self._blind_sphere_estimate_ready() or timed_out)
-            ):
-                if self._finish_blind_sphere_sampling():
-                    self.blind_direction_estimate_pending = False
-                    self._start_blind_thumb_release(now)
-            return
-        if self.continuous_rotation_phase == "blind_direction_sphere_estimate":
-            timed_out = elapsed >= float(
-                self.cfg.blind_reverse_sphere_estimate_sec
-            )
-            if (
-                self._blind_motion_ready(
-                    now,
-                    range(1, 6),
-                    self.cfg.blind_reverse_sphere_estimate_sec,
-                )
-                and (self._blind_sphere_estimate_ready() or timed_out)
-                and self._finish_blind_sphere_sampling()
-            ):
-                self.blind_direction_estimate_pending = False
-                self._start_blind_thumb_release(now)
-            return
-        if self.continuous_rotation_phase == "blind_forward_sphere_estimate":
-            timed_out = elapsed >= float(
-                self.cfg.blind_reverse_sphere_estimate_sec
-            )
-            if (
-                self._blind_motion_ready(
-                    now,
-                    range(1, 6),
-                    self.cfg.blind_reverse_sphere_estimate_sec,
-                )
-                and (self._blind_sphere_estimate_ready() or timed_out)
-                and self._finish_blind_sphere_sampling()
-            ):
-                self.blind_direction_estimate_pending = False
-                self._start_blind_middle_release(now)
+                    self._start_blind_middle_release(now)
             return
         if self.continuous_rotation_phase == "blind_middle_release":
             if self._blind_motion_ready(
@@ -1445,39 +1111,17 @@ class GraspController:
             ):
                 self._start_blind_regrasp(3, now)
             return
-        if self.continuous_rotation_phase in (
-            "blind_pinky_regrasp",
-            "blind_reverse_pinky_regrasp",
-        ):
-            estimate_after_regrasp = not self.blind_direction_change_pending
-            regrasp_sec = (
-                self.cfg.blind_pinky_regrasp_sec
-                if self.continuous_rotation_phase == "blind_pinky_regrasp"
-                else self.cfg.continuous_rotation_move_sec
-            )
-            if self._blind_motion_ready(
-                now,
-                (3, 5),
-                regrasp_sec,
-                self.cfg.blind_pre_estimate_speed_drop_ratio
-                if estimate_after_regrasp else None,
-            ):
-                if (
-                    self.continuous_rotation_phase == "blind_pinky_regrasp"
-                    and not self.blind_direction_change_pending
-                ):
-                    self._start_blind_forward_sphere_estimate(now)
-                elif (
-                    self.continuous_rotation_phase
-                    == "blind_reverse_pinky_regrasp"
-                    and not self.blind_direction_change_pending
-                ):
-                    self._clear_blind_sphere_samples()
-                    self._set_continuous_rotation_phase(
-                        "blind_reverse_sphere_estimate", now
-                    )
-                else:
-                    self._advance_blind_rotation(3, now)
+        if self.continuous_rotation_phase in ("blind_pinky_regrasp", "blind_reverse_pinky_regrasp"):
+            regrasp_sec = (self.cfg.blind_pinky_regrasp_sec
+                           if self.continuous_rotation_phase == "blind_pinky_regrasp"
+                           else self.cfg.continuous_rotation_move_sec)
+            if self._blind_motion_ready(now, (3, 5), regrasp_sec,
+                                        self.cfg.blind_pre_estimate_speed_drop_ratio
+                                        if not self.blind_direction_change_pending else None):
+                if self._surface_slope_stable(now):
+                    self._advance_blind_rotation(3, now, capture=False)
+            else:
+                self.surface_feedback_samples.clear()
             return
         if self.continuous_rotation_phase.startswith("continuous_release_"):
             if elapsed >= float(self.cfg.continuous_rotation_release_sec):
@@ -1510,17 +1154,12 @@ class GraspController:
             )
         ):
             self.blind_direction_change_pending = False
-            self.blind_direction_estimate_pending = False
             self.blind_rotation_direction = 1
             self.blind_reverse_base_q = None
-            self.blind_sphere_estimate_valid = False
-            self.blind_sphere_center_world[:] = 0.0
-            self.blind_thumb_lift_pending = False
-            self.blind_thumb_down_pending = False
+            self.blind_initial_grasp_q = None
+            self.blind_pinky_reference_center = None
             self.blind_pose_rotation_thumb_contact_seen = False
             self.blind_thumb_missed_rotation_count = 0
-            self.ui_sphere_center_hand = None
-            self._clear_blind_sphere_samples()
             self.apply_grasp_type(5, now, internal=True)
             self.continuous_rotation_active = True
             self._set_continuous_rotation_phase("blind_grasp_settle", now)
@@ -2016,6 +1655,23 @@ class GraspController:
                 return None
             self.relative_rotation_angular_velocity = step / dt
             self.relative_rotation_current_rad += step
+            start_mean = np.mean(list(self.relative_rotation_start_fingertips.values()), axis=0)
+            radius = start_mean - self.relative_rotation_pivot
+            axis = self.relative_rotation_axis
+            angle = self.relative_rotation_current_rad
+            expected_mean = (self.relative_rotation_pivot + radius * np.cos(angle)
+                             + np.cross(axis, radius) * np.sin(angle)
+                             + axis * np.dot(axis, radius) * (1 - np.cos(angle)))
+            observed_mean = (self.ellipse_fit_requested_mean if self.ellipse_fit_requested_mean is not None
+                             else np.mean(list(tip_positions.values()), axis=0))
+            # shortcut: rolling can move the FK reference; true object-center hold needs extra sensing.
+            center_error = observed_mean - expected_mean
+            alpha = float(self.cfg.relative_rotation_velocity_alpha)
+            if not np.isfinite(alpha) or not 0 < alpha <= 1:
+                return None
+            self.rotation_center_velocity = ((1 - alpha) * self.rotation_center_velocity
+                                             + alpha * (center_error - self.rotation_center_error) / dt)
+            self.rotation_center_error = center_error
             self.relative_rotation_last_wrapped_angle = wrapped
             self.rotation_ellipse_updated_at = self.ellipse_fit_requested_at
             self.relative_rotation_error_rad = self.relative_rotation_target_rad - self.relative_rotation_current_rad
@@ -2025,6 +1681,7 @@ class GraspController:
         if self.ellipse_fit_future is None and now - self.rotation_ellipse_updated_at >= period:
             self.ellipse_fit_requested_at = now
             finger_ids = sorted(self.relative_rotation_start_fingertips)
+            self.ellipse_fit_requested_mean = np.mean([tip_positions[i] for i in finger_ids], axis=0)
             self.ellipse_fit_future = self.ellipse_fit_executor.submit(
                 estimate_thumb_pair_rotation,
                 np.array([self.relative_rotation_start_fingertips[i] for i in finger_ids]),
@@ -2034,6 +1691,7 @@ class GraspController:
 
     def _calc_ellipse_rotation_forces(self, tip_positions, now):
         forces = self._zero_translation_forces(tip_positions)
+        self.rotation_center_hold_forces = self._zero_translation_forces(tip_positions)
         self.relative_rotation_command_moment = 0.0
         gain = float(self.cfg.ellipse_rotation_kp)
         damping = float(self.cfg.ellipse_rotation_kd)
@@ -2043,12 +1701,18 @@ class GraspController:
         ramp = float(self.cfg.relative_rotation_reference_ramp_sec)
         limit = float(self.cfg.relative_rotation_force_limit)
         radius_min = float(self.cfg.relative_rotation_radius_min)
+        center_kp = float(self.cfg.ellipse_rotation_center_kp)
+        center_kd = float(self.cfg.ellipse_rotation_center_kd)
+        center_limit = float(self.cfg.ellipse_rotation_center_force_limit)
+        center_error_limit = float(self.cfg.relative_rotation_position_error_limit_m)
         elapsed = float(now) - self.relative_rotation_started_at
         if (set(tip_positions) != set(self.relative_rotation_start_fingertips)
                 or any(np.shape(p) != (3,) or not np.all(np.isfinite(p)) for p in tip_positions.values())
                 or not np.all(np.isfinite([now, gain, damping, self.relative_rotation_angular_velocity,
-                                           tolerance, period, timeout, ramp, limit, radius_min]))
+                                           tolerance, period, timeout, ramp, limit, radius_min,
+                                           center_kp, center_kd, center_limit, center_error_limit]))
                 or min(gain, tolerance, period, timeout, limit, radius_min) <= 0
+                or min(center_kp, center_kd) < 0 or min(center_limit, center_error_limit) <= 0
                 or damping < 0 or ramp < 0 or elapsed < 0):
             self.relative_rotation_phase = "rotation_error"
             return forces
@@ -2057,6 +1721,10 @@ class GraspController:
             return forces
         updated = self._update_ellipse_rotation_observation(tip_positions, now)
         if updated is None:
+            self.relative_rotation_phase = "rotation_error"
+            return forces
+        if (not np.all(np.isfinite([self.rotation_center_error, self.rotation_center_velocity]))
+                or np.linalg.norm(self.rotation_center_error) > center_error_limit):
             self.relative_rotation_phase = "rotation_error"
             return forces
         self.relative_rotation_error_rad = self.relative_rotation_target_rad - self.relative_rotation_current_rad
@@ -2076,15 +1744,29 @@ class GraspController:
             if tangent_length <= 1e-6:
                 self.relative_rotation_phase = "rotation_error"
                 return self._zero_translation_forces(tip_positions)
-            magnitude = np.clip(
+            magnitude = (
                 (gain * error - damping * self.relative_rotation_angular_velocity)
-                / max(float(np.linalg.norm(radius)), radius_min), -limit, limit,
+                / max(float(np.linalg.norm(radius)), radius_min)
             )
             forces[finger] = magnitude * tangent / tangent_length
-        self.relative_rotation_command_moment = sum(
+        moment = sum(
             float(np.dot(np.cross(np.asarray(tip_positions[i]) - center, force), axis))
             for i, force in forces.items()
         )
+        hold_force = -center_kp * self.rotation_center_error - center_kd * self.rotation_center_velocity
+        hold_force *= min(1., center_limit / max(np.linalg.norm(hold_force), 1e-12))
+        ids = sorted(tip_positions)
+        allocation = allocate_rotation_wrench(
+            [tip_positions[i] for i in ids], center, axis, moment, hold_force, limit)
+        if allocation is None:
+            self.relative_rotation_phase = "rotation_error"
+            return self._zero_translation_forces(tip_positions)
+        rotation, hold = allocation
+        forces = {finger: rotation[j] for j, finger in enumerate(ids)}
+        self.rotation_center_hold_forces = {finger: hold[j] for j, finger in enumerate(ids)}
+        self.relative_rotation_command_moment = sum(
+            float(np.dot(np.cross(np.asarray(tip_positions[i]) - center, force + self.rotation_center_hold_forces[i]), axis))
+            for i, force in forces.items())
         return forces
 
     def _calc_relative_rotation_forces(
@@ -2096,6 +1778,7 @@ class GraspController:
         """Track non-thumb fingertip targets about the thumb pivot."""
 
         rotation_forces = self._zero_translation_forces(tip_positions)
+        self.rotation_center_hold_forces = self._zero_translation_forces(tip_positions)
         self.relative_rotation_command_moment = 0.0
         if self.rotation_ellipse is not None:
             if self.relative_rotation_phase == "rotating":
@@ -2694,7 +2377,6 @@ class GraspController:
                 clipped[joint_index], -float(limit), float(limit)
             )
         return clipped
-
 
     def _set_card_phase(
         self,
@@ -3729,9 +3411,7 @@ class GraspController:
             valid = ", ".join(map(str, self.pose_type_targets))
             raise ValueError(f"pose_type must be one of: {valid}")
         self.cancel_continuous_rotation()
-        self.sphere_estimator.reset()
-        self.pre_rotation_sphere_estimator.reset()
-        self.blind_initial_sphere_q = None
+        self.blind_initial_grasp_q = None
         self.blind_reverse_base_q = None
         self.joint_rotation_test_active = False
         state, state_start, _ = self._apply_pose_type_command(pose_type, now)
@@ -3752,9 +3432,7 @@ class GraspController:
         self.joint_rotation_test_active = False
         if not internal:
             self.cancel_continuous_rotation()
-            self.sphere_estimator.reset()
-            self.pre_rotation_sphere_estimator.reset()
-            self.blind_initial_sphere_q = None
+            self.blind_initial_grasp_q = None
             self.blind_reverse_base_q = None
 
         if requested_count == 7:
@@ -3869,27 +3547,19 @@ class GraspController:
         self.hand_qdot = qdot.copy()
         if self.state_start == 0.0:
             self.state_start = now
-        if (
-            self.continuous_rotation_active
-            and self.pose_type in (5, 6)
-            and self.blind_sphere_sampled_hand_x is not None
-            and (
-                self.blind_sphere_sampled_hand_x
-                <= float(self.cfg.blind_sphere_min_hand_x_m)
-                or self.blind_sphere_sampled_hand_x
-                >= float(self.cfg.blind_sphere_max_hand_x_m)
-            )
-        ):
-            self._log(
-                "[CONTINUOUS_ROTATION] sphere hand X outside safe range; "
-                "returning to blind pre-rotation pose"
-            )
-            self.apply_pose_type(self.pose_type, now)
         self._process_timers(now)
+        if (not self.surface_feedback_final_valid
+                and self.state == "GROPED_GRASP" and set(self.use_fingers) == {1, 2, 3, 4, 5}
+                and self.continuous_rotation_phase == "idle"
+                and self.relative_rotation_phase == "idle" and self.relative_translation_phase == "idle"):
+            if np.max(np.abs(qdot)) <= self.cfg.blind_joint_velocity_threshold_rad_s:
+                self._surface_slope_stable(now)
+            else:
+                self.surface_feedback_samples.clear()
         self._process_continuous_rotation(now)
-        if now - self.blind_sphere_last_update_at >= TACTILE_GEOMETRY_UPDATE_SEC:
-            self.blind_sphere_last_update_at = float(now)
-            self._update_blind_sphere_geometry(now)
+        if now - self.tactile_geometry_last_update_at >= TACTILE_GEOMETRY_UPDATE_SEC:
+            self.tactile_geometry_last_update_at = float(now)
+            self._update_tactile_contact_points()
 
         err = np.zeros(JOINT_COUNT, dtype=np.float64)
         grasp_tau = np.zeros(JOINT_COUNT, dtype=np.float64)
@@ -4075,19 +3745,20 @@ class GraspController:
                     )
                 )
                 rotation_forces.update(generic_rotation_forces)
+                center_hold_forces.update(self.rotation_center_hold_forces)
                 if self.relative_rotation_phase in {
                     "rotating",
                     "rotation_reached",
                 }:
                     total_forces = _copy_finger_vectors(base_total_forces)
                     for finger in self.use_fingers:
-                        total_forces[finger] += rotation_forces[finger]
+                        total_forces[finger] += rotation_forces[finger] + center_hold_forces[finger]
                     grasp_tau = self.policy.calc_tau_from_total_forces(
                         self.hand_q,
                         total_forces,
                     )
                     if self.rotation_ellipse is not None:
-                        relative_rotation_control_mode = "ellipse_tangential_jacobian_transpose"
+                        relative_rotation_control_mode = "ellipse_balanced_wrench_center_hold"
                     elif self.relative_rotation_phase == "rotating":
                         relative_rotation_control_mode = (
                             "cartesian_thumb_pivot_jacobian_transpose"
@@ -4237,38 +3908,6 @@ class GraspController:
 
         else:
             tau = np.zeros(JOINT_COUNT, dtype=np.float64)
-
-        active_sphere_estimator = (
-            self.pre_rotation_sphere_estimator
-            if self.pose_type == 5
-            else self.sphere_estimator
-        )
-        active_sphere_estimator.update(
-            np.array([
-                fingertip_positions.get(finger, np.zeros(3))
-                for finger in range(1, 6)
-            ]),
-            qdot,
-            self.use_fingers,
-            now,
-            eligible=(
-                self.state == "GROPED_GRASP"
-                and self.regular_force_balance_error_started_at is None
-                and self.relative_rotation_phase not in {"rotating", "centering"}
-                and self.relative_translation_phase != "translating"
-                and (
-                    active_sphere_estimator.radius is not None
-                    or self.active_finger_count == 5
-                )
-            ),
-        )
-        if (
-            self.blind_initial_sphere_q is None
-            and self.pose_type in (5, 6)
-            and active_sphere_estimator.radius is not None
-            and active_sphere_estimator.initial_center is not None
-        ):
-            self.blind_initial_sphere_q = self.hand_q.copy()
 
         return ControlOutput(
             tau=np.asarray(tau, dtype=np.float64),

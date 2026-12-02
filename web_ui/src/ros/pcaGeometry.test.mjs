@@ -9,13 +9,13 @@ const axisV = { x: -1 / Math.sqrt(2), y: 1 / Math.sqrt(2), z: 0 };
 const normal = { x: -1 / Math.sqrt(6), y: -1 / Math.sqrt(6), z: 2 / Math.sqrt(6) };
 const dot = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z;
 const close = (a, b, tolerance = 2e-6) => assert(Math.abs(a - b) < tolerance, `${a} != ${b}`);
-// True fingertip centers are 5 mm along the ellipse's outward normal, not radial offsets.
+// True fingertip centers are 9 mm along the ellipse's outward normal, not radial offsets.
 function contacts(a, b, angles, origin = center, u = axisU, v = axisV) {
   return angles.map((t) => {
     const nx = Math.cos(t) / a, ny = Math.sin(t) / b;
     const length = Math.hypot(nx, ny);
-    const x = a * Math.cos(t) + 0.005 * nx / length;
-    const y = b * Math.sin(t) + 0.005 * ny / length;
+    const x = a * Math.cos(t) + 0.009 * nx / length;
+    const y = b * Math.sin(t) + 0.009 * ny / length;
     return Object.fromEntries(["x", "y", "z"].map((key) => [key, origin[key] + u[key] * x + v[key] * y]));
   });
 }
@@ -64,7 +64,7 @@ for (const p of points) {
     const t = i * 2 * Math.PI / 10000;
     closest = Math.min(closest, Math.hypot(x - section.major * Math.cos(t), y - section.minor * Math.sin(t)));
   }
-  close(closest, 0.005);
+  close(closest, 0.009);
   assert((x / section.major) ** 2 + (y / section.minor) ** 2 > 1);
 }
 assert.equal(fitPcaSection(points.slice(1)), null);
@@ -80,7 +80,7 @@ const noisy = fitPcaSection(points.map((p, i) => ({ ...p, y: p.y + 0.0001 * Math
 assert(noisy && noisy.fitRms <= 0.001);
 close(noisy.major, 0.04, 0.0005);
 close(noisy.minor, 0.02, 0.0005);
-for (const radius of [0.004, 0.005]) {
+for (const radius of [0.004, 0.005, 0.008, 0.009]) {
   assert.equal(fitPcaSection(angles.map((t) => ({ x: 0, y: radius * Math.cos(t), z: radius * Math.sin(t) }))), null);
 }
 const debug = {

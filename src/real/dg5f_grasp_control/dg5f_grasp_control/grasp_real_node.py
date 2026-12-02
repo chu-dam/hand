@@ -10,7 +10,7 @@ from ament_index_python.packages import get_package_share_directory
 from dg5f_grasp_interfaces.msg import GraspDebug
 from geometry_msgs.msg import Vector3Stamped
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool, Float64, Float64MultiArray, Int32, String
+from std_msgs.msg import Bool, Float64, Float64MultiArray, Int32
 
 from dg5f_grasp_control.config import RuntimeConfig
 from dg5f_grasp_control.control_utils import pose_pd, publish_effort, zero_effort
@@ -128,6 +128,7 @@ class GraspRealRunner:
             10,
         )
         node.create_subscription(Int32, cfg.command_topic, self.command_cb, 10)
+        prefix = "/dg5f_grasp_control/right" if cfg.hand_side == "right" else "/dg5f_grasp_control"
         node.create_subscription(Int32, cfg.pose_topic, self.pose_type_cb, 10)
         node.create_subscription(Float64, cfg.alpha1_topic, self.alpha1_cb, 10)
         node.create_subscription(
@@ -184,18 +185,6 @@ class GraspRealRunner:
             self.rotation_matrix_cb,
             10,
         )
-        node.create_subscription(
-            Float64MultiArray,
-            f"/dg5f_grasp_control/{cfg.hand_side}/ui_sphere_center_hand",
-            self.ui_sphere_center_hand_cb,
-            10,
-        )
-        node.create_subscription(
-            String,
-            f"/dg5f_grasp_control/{cfg.hand_side}/ui_sphere_estimate_status",
-            self.ui_sphere_estimate_status_cb,
-            10,
-        )
 
     def joint_cb(self, msg):
         now = time()
@@ -238,15 +227,6 @@ class GraspRealRunner:
         if data.size < 25 or not np.all(np.isfinite(data[:25])):
             return
         self.controller.set_tactile_contacts(data[:25].reshape(5, 5))
-
-    def ui_sphere_center_hand_cb(self, msg):
-        data = np.asarray(msg.data, dtype=np.float64)
-        if data.size < 3 or not np.all(np.isfinite(data[:3])):
-            return
-        self.controller.set_ui_sphere_center_hand(data[:3])
-
-    def ui_sphere_estimate_status_cb(self, msg):
-        self.node.get_logger().warn(f"[FK_SPHERE] estimate failed: {msg.data}")
 
     def command_cb(self, msg):
         if self.teaching_mode or self.pending_teaching_mode is True:
@@ -324,7 +304,7 @@ class GraspRealRunner:
             self.controller.request_blind_direction_change()
 
     def blind_tactile_mode_cb(self, msg):
-        self.controller.set_blind_use_tactile_estimation(bool(msg.data))
+        self.controller.set_blind_use_tactile_feedback(bool(msg.data))
 
     def alpha1_cb(self, msg):
         if self.controller.continuous_rotation_active:

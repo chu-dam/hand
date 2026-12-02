@@ -1,7 +1,7 @@
 import { decodeFingerIds, type GraspDebugMessage, type Point3 } from "./types.ts";
 import { fitEllipseContacts } from "./ellipseContactFit.ts";
 
-const FINGERTIP_RADIUS_M = 0.010 / 2;
+const FINGERTIP_RADIUS_M = 0.009;
 
 export interface PcaSection {
   center: Point3;

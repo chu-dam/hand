@@ -224,6 +224,13 @@ def build_grasp_debug_message(
             controller_phase = "idle"
 
     message = GraspDebug()
+    message.surface_feedback_valid = controller.surface_feedback_slope is not None
+    message.surface_feedback_final_valid = controller.surface_feedback_final_valid
+    message.surface_feedback_slope = float(controller.surface_feedback_slope or 0.)
+    message.surface_feedback_offset_m = float(controller.surface_feedback_offset_m)
+    message.surface_feedback_applied_m = controller.surface_feedback_applied_m.tolist()
+    message.surface_feedback_applied_valid = controller.surface_feedback_applied_valid.tolist()
+    message.surface_feedback_ik_status = controller.surface_feedback_ik_status
     message.header.stamp = stamp
     message.header.frame_id = str(frame_id)
     message.finger_ids = list(FINGER_IDS)
@@ -238,31 +245,6 @@ def build_grasp_debug_message(
     ]
     message.geometric_centroid = _point(cg)
     message.virtual_centroid = _point(cv)
-    message.blind_sphere_estimate_valid = bool(
-        controller.blind_sphere_estimate_valid
-    )
-    message.blind_sphere_center = _point(controller.blind_sphere_center)
-    message.blind_sphere_effective_radius_m = float(
-        controller.blind_sphere_effective_radius_m
-    )
-    message.blind_sphere_fit_rms_error_m = float(
-        controller.blind_sphere_fit_rms_error_m
-    )
-    sphere = (
-        controller.pre_rotation_sphere_estimator
-        if controller.pose_type == 5
-        else controller.sphere_estimator
-    )
-    message.sphere_radius_m = float(sphere.radius or 0.0)
-    message.sphere_fit_rms_m = float(sphere.rms)
-    message.sphere_center = _point(
-        sphere.last_center if sphere.last_center is not None else np.zeros(3)
-    )
-    message.sphere_center_valid = bool(sphere.center is not None)
-    message.sphere_target_hand_x_m = float(
-        controller._blind_fk_sphere_target_hand_x()
-    )
-    message.sphere_estimation_state = str(sphere.state)
     message.relative_rotation_start_centroid = _point(
         relative_rotation_start_centroid
     )

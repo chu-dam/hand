@@ -190,7 +190,6 @@ export function App() {
             controlsReady={controlsReady}
             onRotationMatrix={ros.setRotationMatrix}
             onCompensationMode={ros.setCompensationMode}
-            onSphereCenterHand={ros.setSphereCenterHand}
             onPose={ros.setPoseType}
             onGrasp={ros.setGraspType}
             onContinuousRotation={ros.setContinuousRotation}

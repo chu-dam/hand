@@ -2,11 +2,12 @@ import unittest
 from concurrent.futures import Future
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
 from dg5f_grasp_control.config import RuntimeConfig
-from dg5f_grasp_control.ellipse_estimation import fit_ellipse_section, estimate_thumb_pair_rotation, grasp_rotation_frame
+from dg5f_grasp_control.ellipse_estimation import fit_ellipse_section, estimate_thumb_pair_rotation, grasp_rotation_frame, allocate_rotation_wrench
 from dg5f_grasp_control.grasp_controller import GraspController
 from dg5f_grasp_control.grasp_policy import polygon_centroid_3d
 
@@ -15,7 +16,7 @@ def contacts(angle=0., a=0.04, b=0.02, translation=None):
     t = np.array([0.1, 1., 2.4, 3.5, 5.1])
     normals = np.column_stack((np.cos(t) / a, np.sin(t) / b))
     normals /= np.linalg.norm(normals, axis=1)[:, None]
-    xy = np.column_stack((a * np.cos(t), b * np.sin(t))) + 0.005 * normals
+    xy = np.column_stack((a * np.cos(t), b * np.sin(t))) + 0.009 * normals
     c, s = np.cos(angle), np.sin(angle)
     xy = xy @ np.array([[c, s], [-s, c]])
     u = np.array([1., 1., 1.]) / np.sqrt(3)
@@ -46,6 +47,7 @@ class EllipseRotationTest(unittest.TestCase):
             np.array([points[i] for i in ids]), controller.rotation_ellipse, ids))
         controller.ellipse_fit_future = future
         controller.ellipse_fit_requested_at = sample_time
+        controller.ellipse_fit_requested_mean = np.mean(list(points.values()), axis=0)
         return controller._calc_relative_rotation_forces(points, sample_time if process_time is None else process_time)
 
     def test_fit_recovers_offset_contacts_and_tilted_plane(self):
@@ -61,7 +63,7 @@ class EllipseRotationTest(unittest.TestCase):
         self.assertIsNone(fit_ellipse_section(np.full((5, 3), np.nan)))
         self.assertIsNone(fit_ellipse_section(np.zeros((4, 3))))
 
-    def test_axis_pivot_and_signed_tangential_force_on_all_fingers(self):
+    def test_axis_pivot_and_pure_rotation_wrench(self):
         for sign in [-1, 1]:
             controller, points = self.controller(relative_rotation_reference_ramp_sec=0.)
             self.assertTrue(controller.prepare_relative_rotation(sign * np.deg2rad(10), 0., ellipse=True))
@@ -72,11 +74,11 @@ class EllipseRotationTest(unittest.TestCase):
             for finger, force in forces.items():
                 radius = points[finger] - center
                 self.assertGreater(np.linalg.norm(force), 0)
-                self.assertAlmostEqual(np.dot(force, radius), 0, places=10)
                 self.assertAlmostEqual(np.dot(force, axis), 0, places=10)
-                expected = controller.cfg.ellipse_rotation_kp * np.deg2rad(10) / max(np.linalg.norm(radius), controller.cfg.relative_rotation_radius_min)
-                self.assertAlmostEqual(np.linalg.norm(force), expected, places=7)
-                self.assertGreater(sign * np.dot(np.cross(radius, force), axis), 0)
+            np.testing.assert_allclose(sum(forces.values()), 0., atol=1e-12)
+            moment = sum(np.cross(points[i] - center, f) for i, f in forces.items())
+            self.assertGreater(sign * np.dot(moment, axis), 0)
+            np.testing.assert_allclose(moment, np.dot(moment, axis) * axis, atol=1e-12)
 
     def test_feedback_measures_thumb_middle_angle_despite_translation(self):
         controller, _ = self.controller(relative_rotation_reference_ramp_sec=0.)
@@ -124,7 +126,8 @@ class EllipseRotationTest(unittest.TestCase):
                     np.testing.assert_allclose(reference.center, controller.last_regular_policy_result.cg)
                 force = controller._calc_relative_rotation_forces(start, .01)
                 self.assertEqual(set(force), set(controller.use_fingers))
-                self.assertTrue(all(np.linalg.norm(f) > 0 for f in force.values()))
+                self.assertTrue(any(np.linalg.norm(f) > 0 for f in force.values()))
+                np.testing.assert_allclose(sum(force.values()), 0., atol=1e-12)
                 skew = np.array([[0., -n[2], n[1]], [n[2], 0., -n[0]], [-n[1], n[0], 0.]])
                 angle = sign * .05
                 rotation = np.eye(3) + np.sin(angle) * skew + (1 - np.cos(angle)) * (skew @ skew)
@@ -135,9 +138,8 @@ class EllipseRotationTest(unittest.TestCase):
                 # 2F-I must use thumb->index, 2F-M and all larger grasps use thumb->middle.
                 partner = 3 if 3 in start else 2
                 self.assertIn(partner, start)
-                for i, f in forces.items():
-                    self.assertAlmostEqual(np.dot(f, n), 0., places=8)
-                    self.assertAlmostEqual(np.dot(f, current[i] - reference.center), 0., places=8)
+                np.testing.assert_allclose(sum(forces.values()), 0., atol=1e-12)
+                np.testing.assert_allclose(controller.rotation_center_error, 0., atol=1e-12)
                 controller.apply_grasp_type(-1, .06)
                 self.assertIsNone(controller.rotation_ellipse)
 
@@ -289,14 +291,116 @@ class EllipseRotationTest(unittest.TestCase):
             controller.prepare_relative_rotation(.1, 0., ellipse=True)
             controller.relative_rotation_angular_velocity = velocity
             forces = controller._calc_relative_rotation_forces(points, .01)
-            for finger, force in forces.items():
-                radius = points[finger] - controller.relative_rotation_pivot
-                tangent = np.cross(controller.relative_rotation_axis, radius)
-                tangent /= np.linalg.norm(tangent)
-                expected = (.5 * .1 - .05 * velocity) / max(np.linalg.norm(radius), controller.cfg.relative_rotation_radius_min)
-                self.assertAlmostEqual(np.dot(force, tangent), expected, places=7)
+            np.testing.assert_allclose(sum(forces.values()), 0., atol=1e-12)
+            moment = sum(np.cross(points[i] - controller.relative_rotation_pivot, f) for i, f in forces.items())
+            np.testing.assert_allclose(moment, controller.relative_rotation_command_moment * controller.relative_rotation_axis, atol=1e-12)
             if velocity == 2.:
                 self.assertLess(controller.relative_rotation_command_moment, 0.)
+
+    def test_center_hold_distinguishes_rigid_rotation_from_translation(self):
+        for mode in [1, 2, 3, 4, 5]:
+            for shift in [np.zeros(3), np.array([.002, -.001, .003])]:
+                controller, start = self.controller(grasp_type=mode, relative_rotation_reference_ramp_sec=0.)
+                controller.prepare_relative_rotation(.3, 0., ellipse=True)
+                n, c = controller.relative_rotation_axis, controller.relative_rotation_pivot
+                angle = .1
+                current = {}
+                for i, p in start.items():
+                    r = p - c
+                    current[i] = c + r * np.cos(angle) + np.cross(n, r) * np.sin(angle) + n * np.dot(n, r) * (1 - np.cos(angle)) + shift
+                forces = self.feedback(controller, current, .05)
+                self.assertEqual(controller.relative_rotation_phase, "rotating")
+                np.testing.assert_allclose(controller.rotation_center_error, shift, atol=1e-12)
+                np.testing.assert_allclose(sum(forces.values()), 0., atol=1e-12)
+                hold = sum(controller.rotation_center_hold_forces.values())
+                if np.linalg.norm(shift) == 0:
+                    np.testing.assert_allclose(hold, 0., atol=1e-12)
+                else:
+                    self.assertLess(np.dot(hold, shift), 0.)
+                    self.assertLessEqual(np.linalg.norm(hold), controller.cfg.ellipse_rotation_center_force_limit + 1e-12)
+                for i in forces:
+                    self.assertLessEqual(np.linalg.norm(forces[i] + controller.rotation_center_hold_forces[i]), controller.cfg.relative_rotation_force_limit + 1e-12)
+
+    def test_center_sample_uses_worker_timestamp_and_snapshot(self):
+        controller, _ = self.controller(relative_rotation_reference_ramp_sec=0.)
+        controller.prepare_relative_rotation(.3, 0., ellipse=True)
+        sample = contacts(angle=-.05, translation=np.array([.001, .002, 0.]))
+        controller._calc_relative_rotation_forces(sample, .051)
+        controller.ellipse_fit_future.result(timeout=2.)
+        controller._calc_relative_rotation_forces(contacts(translation=np.array([.01, 0., 0.])), .06)
+        np.testing.assert_allclose(controller.rotation_center_error, [.001, .002, 0.], atol=1e-12)
+
+    def test_center_hold_limit_shutdown_and_reset(self):
+        controller, _ = self.controller(relative_rotation_reference_ramp_sec=0., relative_rotation_force_limit=.05)
+        controller.prepare_relative_rotation(.3, 0., ellipse=True)
+        current = contacts(angle=-.05, translation=np.array([.005, .003, .002]))
+        rotation = self.feedback(controller, current, .05)
+        for i, force in rotation.items():
+            self.assertLessEqual(np.linalg.norm(force + controller.rotation_center_hold_forces[i]), .050000001)
+        # Reached, error and timeout never leave a cached hold force active.
+        for phase in ["rotation_reached", "rotation_error", "rotation_timeout"]:
+            controller.relative_rotation_phase = phase
+            controller._calc_relative_rotation_forces(current, .06)
+            np.testing.assert_allclose(list(controller.rotation_center_hold_forces.values()), 0.)
+        controller.cancel_relative_rotation()
+        np.testing.assert_array_equal(controller.rotation_center_error, 0.)
+        np.testing.assert_array_equal(controller.rotation_center_velocity, 0.)
+        self.assertEqual(controller.rotation_center_hold_forces, {})
+
+    def test_excessive_drift_and_invalid_center_gains_stop(self):
+        cases = [dict(ellipse_rotation_center_kp=-1.), dict(ellipse_rotation_center_kd=np.nan),
+                 dict(ellipse_rotation_center_force_limit=0.), dict(relative_rotation_velocity_alpha=np.nan), {}]
+        for gains in cases:
+            controller, _ = self.controller(relative_rotation_reference_ramp_sec=0., **gains)
+            controller.prepare_relative_rotation(.3, 0., ellipse=True)
+            points = contacts(translation=np.array([.03, 0., 0.]) if not gains else None)
+            forces = self.feedback(controller, points, .05)
+            self.assertEqual(controller.relative_rotation_phase, "rotation_error")
+            np.testing.assert_allclose(list(forces.values()), 0.)
+            np.testing.assert_allclose(list(controller.rotation_center_hold_forces.values()), 0.)
+
+    def test_allocator_preserves_net_force_and_moment_under_force_scaling(self):
+        points = np.array(list(contacts().values()))
+        center = np.array([.1, -.02, .08])
+        axis = fit_ellipse_section(points).normal
+        hold_force = np.array([.2, -.1, .3])
+        for limit in [10., .01]:
+            rotation, hold = allocate_rotation_wrench(points, center, axis, .02, hold_force, limit)
+            np.testing.assert_allclose(rotation.sum(axis=0), 0., atol=1e-12)
+            net = hold.sum(axis=0)
+            scale = np.dot(net, hold_force) / np.dot(hold_force, hold_force)
+            np.testing.assert_allclose(net, scale * hold_force, atol=1e-12)
+            moment = np.cross(points - center, rotation + hold).sum(axis=0)
+            np.testing.assert_allclose(moment, scale * .02 * axis, atol=1e-12)
+            self.assertLessEqual(np.linalg.norm(rotation + hold, axis=1).max(), limit + 1e-12)
+        self.assertIsNone(allocate_rotation_wrench(np.zeros((2, 3)), center, axis, .1, hold_force, 1.))
+        self.assertIsNone(allocate_rotation_wrench(points * np.nan, center, axis, .1, hold_force, 1.))
+
+    def test_control_step_applies_and_reports_hold_with_existing_grasp(self):
+        controller, start = self.controller(relative_rotation_reference_ramp_sec=0.)
+        q = np.zeros(20)
+        base = controller.policy.calc_grasp_tau(q)
+        start_result = replace(base, fingertip_positions=start,
+                               cg=polygon_centroid_3d(np.array(list(start.values()))))
+        with patch.object(controller.policy, "calc_grasp_tau", return_value=start_result):
+            controller.step(q, q, now=0.)
+        self.assertTrue(controller.prepare_relative_rotation(.3, 0., ellipse=True))
+        points = contacts(angle=-.05, translation=np.array([.002, -.001, 0.]))
+        self.feedback(controller, points, .05)
+        current_result = replace(start_result, fingertip_positions=points)
+        with patch.object(controller.policy, "calc_grasp_tau", return_value=current_result):
+            output = controller.step(q, q, now=.06)
+            stopped = controller.step(q, q, now=controller.cfg.relative_rotation_timeout_sec)
+        self.assertEqual(output.relative_rotation_control_mode, "ellipse_balanced_wrench_center_hold")
+        self.assertGreater(np.linalg.norm(sum(output.center_hold_forces.values())), 0.)
+        for i in start:
+            np.testing.assert_allclose(output.grasp_forces[i], base.grasp_forces[i])
+            np.testing.assert_allclose(output.total_forces[i], output.grasp_forces[i]
+                                       + output.rotation_forces[i] + output.center_hold_forces[i]
+                                       + output.collision_forces[i], atol=1e-12)
+        np.testing.assert_allclose(output.grasp_tau, controller.policy.calc_tau_from_total_forces(q, output.total_forces))
+        np.testing.assert_allclose(list(stopped.center_hold_forces.values()), 0.)
+        np.testing.assert_allclose(list(stopped.rotation_forces.values()), 0.)
 
     def test_zero_d_gain_preserves_p_force_and_invalid_d_gain_stops(self):
         controller, points = self.controller(relative_rotation_reference_ramp_sec=0., ellipse_rotation_kd=0.)

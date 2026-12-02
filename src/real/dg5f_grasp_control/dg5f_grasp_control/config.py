@@ -23,6 +23,12 @@ class RuntimeConfig:
     dt: float = 0.005
     hand_limit: float = 7.5
     log_dt: float = 0.25
+    surface_feedback_enabled: bool = True
+    surface_feedback_target_slope: float = 0.13
+    surface_feedback_positive_mm: float = 15.0
+    surface_feedback_negative_mm: float = 17.0
+    surface_feedback_max_offset_m: float = 0.004
+    surface_feedback_sample_sec: float = 0.05
 
     use_finger_count: int = 0
 
@@ -46,14 +52,12 @@ class RuntimeConfig:
     continuous_rotation_move_sec: float = 0.28
     blind_rotation_grasp_settle_sec: float = 0.50
     blind_pinky_regrasp_sec: float = 0.50
-    blind_reverse_sphere_estimate_sec: float = 0.50
+    blind_pinky_release_distance_m: float = 0.010
     blind_motion_min_sec: float = 0.08
     blind_motion_stable_sec: float = 0.08
     blind_joint_velocity_threshold_rad_s: float = 0.05
     blind_regrasp_speed_drop_ratio: float = 0.80
     blind_pre_estimate_speed_drop_ratio: float = 0.95
-    blind_sphere_stable_sample_count: int = 5
-    blind_sphere_stable_max_deviation_m: float = 0.001
     blind_finger_release_deg: float = 8.0
     blind_middle_release_deg: float = 2.0
     blind_forward_middle_j3_release_deg: float = 5.0
@@ -76,25 +80,6 @@ class RuntimeConfig:
     blind_reverse_thumb_j3_target_rad: float = -0.1991
     blind_reverse_thumb_j4_target_rad: float = 0.8927
     blind_reverse_pinky_release_deg: float = 8.0
-    blind_sphere_lift_hand_x_threshold_m: float = 0.1014456
-    blind_fk_sphere_target_hand_x_m: float = 0.100
-    blind_fk_downward_target_x_offset_m: float = -0.001
-    blind_fk_reverse_target_x_offset_m: float = 0.0
-    blind_sphere_min_hand_x_m: float = 0.0837876
-    blind_sphere_max_hand_x_m: float = 0.1146891
-    blind_fk_hand_x_gain: float = 1.5
-    blind_fk_hand_x_deadband_m: float = 0.0005
-    blind_fk_hand_x_max_correction_m: float = 0.004
-    blind_thumb_lift_j1_target_rad: float = 0.1136
-    blind_thumb_lift_j2_target_rad: float = -1.6558
-    blind_thumb_lift_j3_target_rad: float = -0.2618
-    blind_thumb_lift_j4_target_rad: float = 1.5010
-    blind_reverse_thumb_lift_j1_target_rad: float = 0.3506
-    blind_reverse_thumb_lift_j2_target_rad: float = -1.3271
-    blind_reverse_thumb_lift_j3_target_rad: float = -0.4472
-    blind_reverse_thumb_lift_j4_target_rad: float = 1.5382
-    blind_sphere_effective_radius_m: float = 0.0375
-    blind_sphere_fit_max_error_m: float = 0.008
 
     fric_scale: float = 0.7
     fric_tanh_k: float = 20.0
@@ -168,6 +153,9 @@ class RuntimeConfig:
     ellipse_rotation_max_deg: float = 45.0
     ellipse_rotation_fit_period_sec: float = 0.05
     ellipse_rotation_observation_sec: float = 1.5
+    ellipse_rotation_center_kp: float = 80.0  # N/m, rotation-compensated FK reference
+    ellipse_rotation_center_kd: float = 2.0  # N s/m
+    ellipse_rotation_center_force_limit: float = 2.0  # net N
 
 
     rotation_palm_normal_x: float = -1.0
