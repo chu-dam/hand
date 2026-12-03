@@ -1,4 +1,4 @@
-"""Virtual-contact slope estimation and bounded regrasp X IK."""
+"""Virtual-contact geometry, slope feedback and bounded regrasp X IK."""
 
 import numpy as np
 
@@ -23,6 +23,21 @@ def virtual_contacts(points, q, center, side):
     if np.any(distances <= .009):
         return None
     return origins+.009*inward/distances[:, None]
+
+
+def regrasp_j1_release_deg(contacts, center, upper_deg):
+    """Use the shortest index/middle/ring contact radius; tip correction is already applied."""
+    if contacts is None or center is None:
+        return None
+    contacts, center = np.asarray(contacts, dtype=float), np.asarray(center, dtype=float)
+    if (contacts.shape != (5, 3) or center.shape != (3,)
+            or not np.all(np.isfinite(np.r_[contacts.ravel(), center, upper_deg]))):
+        return None
+    offsets = contacts[1:4]-center
+    radius = float(np.sqrt(np.min(np.einsum("ij,ij->i", offsets, offsets))))
+    # 2*r = 55..75 mm maps to 8..upper_deg, with one sqrt and no diameter conversion.
+    fraction = float(np.clip(100*radius-2.75, 0., 1.))
+    return 8.+fraction*(upper_deg-8.)
 
 
 def radius_slope(points):

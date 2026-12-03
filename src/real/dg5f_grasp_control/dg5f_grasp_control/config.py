@@ -52,7 +52,6 @@ class RuntimeConfig:
     continuous_rotation_move_sec: float = 0.28
     blind_rotation_grasp_settle_sec: float = 0.50
     blind_pinky_regrasp_sec: float = 0.50
-    blind_pinky_release_distance_m: float = 0.010
     blind_motion_min_sec: float = 0.08
     blind_motion_stable_sec: float = 0.08
     blind_joint_velocity_threshold_rad_s: float = 0.05
@@ -61,7 +60,7 @@ class RuntimeConfig:
     blind_finger_release_deg: float = 8.0
     blind_middle_release_deg: float = 2.0
     blind_forward_middle_j3_release_deg: float = 5.0
-    blind_pinky_release_deg: float = 8.0
+    blind_pinky_release_deg: float = 7.0
     blind_finger_j1_release_deg: float = 19.0
     blind_thumb_j1_target_rad: float = 0.1168
     blind_thumb_j2_target_rad: float = -1.6596

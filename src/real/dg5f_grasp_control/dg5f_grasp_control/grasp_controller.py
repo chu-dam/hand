@@ -4,7 +4,6 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, List, Optional
 
 import numpy as np
-from scipy.optimize import least_squares
 
 from dg5f_grasp_control.config import RuntimeConfig
 from dg5f_grasp_control.control_utils import pose_pd
@@ -35,7 +34,7 @@ from dg5f_grasp_control.poses import (
     get_pose_type_targets,
 )
 from dg5f_grasp_control.ellipse_estimation import fit_ellipse_section, estimate_thumb_pair_rotation, grasp_rotation_frame, allocate_rotation_wrench
-from dg5f_grasp_control.surface_feedback import virtual_contacts, radius_slope, slope_to_offset, regrasp_x_ik
+from dg5f_grasp_control.surface_feedback import virtual_contacts, radius_slope, slope_to_offset, regrasp_x_ik, regrasp_j1_release_deg
 
 FINGER_SWITCH_VIA_THREE_DELAY = 0.5
 # Offset from the old FK reference point to the old tip interior reference,
@@ -245,6 +244,8 @@ class GraspController:
         self.surface_feedback_final_valid = False
         self.surface_feedback_applied_valid = np.zeros(5, dtype=bool)
         self.surface_feedback_samples = deque(maxlen=5)
+        self.blind_cached_j1_release_deg = None
+        self.blind_measured_j1_release_deg = None
         self.pose_type = 1
         self.pose_type_targets = get_pose_type_targets(cfg.hand_side)
         self.blind_release_pose_targets = {
@@ -483,6 +484,8 @@ class GraspController:
         self.tactile_contact_geometry_provider = provider
 
     def cancel_continuous_rotation(self) -> None:
+        self.blind_cached_j1_release_deg = None
+        self.blind_measured_j1_release_deg = None
         self.surface_feedback_final_valid = False
         self.surface_feedback_applied_valid[:] = False
         self.surface_feedback_samples.clear()
@@ -659,6 +662,8 @@ class GraspController:
         indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
         target = self.hand_q[indices].copy()
         j1_release_deg = float(self.cfg.blind_finger_j1_release_deg)
+        if finger in (2, 3, 4) and self.blind_cached_j1_release_deg is not None:
+            j1_release_deg = self.blind_cached_j1_release_deg
         if self.blind_rotation_direction >= 0:
             target[0] -= np.deg2rad(
                 0.6 * j1_release_deg if finger == 4 else j1_release_deg
@@ -780,8 +785,11 @@ class GraspController:
         section = fit_ellipse_section(points)
         self.blind_pinky_reference_center = None if section is None else section.center.copy()
         contacts = None if section is None else virtual_contacts(points, self.hand_q, section.center, self.cfg.hand_side)
+        self.blind_measured_j1_release_deg = regrasp_j1_release_deg(
+            contacts, None if section is None else section.center, self.cfg.blind_finger_j1_release_deg)
         measured_slope = radius_slope(contacts)
         if log and not self.surface_feedback_final_valid:
+            self.blind_cached_j1_release_deg = self.blind_measured_j1_release_deg
             self.surface_feedback_slope = measured_slope
             self.surface_feedback_offset_m = slope_to_offset(measured_slope, self.cfg)
             self.surface_feedback_applied_m[:] = 0.
@@ -816,62 +824,33 @@ class GraspController:
         self.surface_feedback_slope = mean
         self.surface_feedback_offset_m = slope_to_offset(mean, self.cfg)
         self.surface_feedback_final_valid = True
+        if self.blind_initial_grasp_q is None:
+            self.blind_initial_grasp_q = self.hand_q.copy()
+        self.blind_cached_j1_release_deg = self.blind_measured_j1_release_deg
         self.surface_feedback_applied_m[:] = 0.
         self.surface_feedback_applied_valid[:] = False
         self.surface_feedback_ik_status = "STABLE_5F"
-        self._log(f"[SURFACE_X_STABLE] slope={mean:.6f} samples=5 dx={self.surface_feedback_offset_m*1000:.3f}mm")
+        self._log(f"[SURFACE_X_STABLE] slope={mean:.6f} samples=5 dx={self.surface_feedback_offset_m*1000:.3f}mm "
+                  f"j1_release_deg={self.blind_cached_j1_release_deg}")
         return True
 
     def _blind_pinky_release_target(self):
-        """Solve one bounded IK target 10 mm outward along the pre/current FK line."""
-        center = self.blind_pinky_reference_center
-        distance = float(self.cfg.blind_pinky_release_distance_m)
-        if center is None or not np.all(np.isfinite(center)) or not np.isfinite(distance) or distance <= 0:
-            return None
-        q = self.hand_q.copy()
+        """Release J1 relative to the current grasp; align J2..J4 to Pre-rotation."""
         ids = np.asarray(FINGER_JOINT_INDEX[5], dtype=int)
-        start = q[ids].copy()
-        point = tip_position(q, 5)
-        direction = tip_position(self.pose_type_targets[5], 5) - point
-        length = float(np.linalg.norm(direction))
-        if not np.all(np.isfinite(q)) or not np.isfinite(length) or length <= 1e-6:
+        target = self.pose_type_targets[5][ids].copy()
+        target[0] = self.hand_q[ids[0]]-np.deg2rad(self.cfg.blind_pinky_release_deg)
+        if not np.all(np.isfinite(target)):
             return None
-        direction /= length
-        if np.dot(point - center, direction) < 0:
-            direction = -direction
-        target = point + distance * direction
         lower, upper = np.asarray(BLIND_RELEASE_JOINT_LIMITS[5], dtype=float)
-
-        def residual(angles):
-            trial = q.copy()
-            trial[ids] = angles
-            return np.r_[tip_position(trial, 5) - target, 0.0001 * (angles - start)]
-
-        def jacobian(angles):
-            trial = q.copy()
-            trial[ids] = angles
-            return np.vstack((tip_jacobian(trial, 5), 0.0001 * np.eye(4)))
-
-        try:
-            result = least_squares(residual, np.clip(start, lower, upper), jac=jacobian,
-                                   bounds=(lower, upper), max_nfev=80, ftol=1e-9, xtol=1e-9, gtol=1e-9)
-        except (ValueError, np.linalg.LinAlgError):
-            return None
-        trial = q.copy()
-        trial[ids] = result.x
-        error = float(np.linalg.norm(tip_position(trial, 5) - target))
-        if not np.all(np.isfinite(result.x)) or not np.isfinite(error) or error > 0.0005:
-            return None
-        return result.x.copy(), target
+        return np.clip(target, lower, upper)
 
     def _start_blind_pinky_release(self, now: float) -> None:
-        solution = self._blind_pinky_release_target()
-        if solution is None:
-            self._log("[PINKY_RELEASE] invalid 5F center/direction or unreachable IK; returning to 5F grasp")
+        pinky_target = self._blind_pinky_release_target()
+        if pinky_target is None:
+            self._log("[PINKY_RELEASE] invalid joint target; returning to 5F grasp")
             self._start_blind_regrasp(3, now)
             self._set_continuous_rotation_phase("blind_pinky_release_error", now)
             return
-        pinky_target, tip_target = solution
         self.use_fingers = [1, 2, 3, 4]
         self.policy = GraspPolicy(self.use_fingers, self.cfg)
         self.active_finger_count = 4
@@ -881,7 +860,7 @@ class GraspController:
         target[pinky] = pinky_target
         self.continuous_rotation_pose_target = target
         self._set_continuous_rotation_phase("blind_pinky_release", now)
-        self._log(f"[PINKY_RELEASE] outward IK target mm={np.round(tip_target * 1000., 2).tolist()}")
+        self._log(f"[PINKY_RELEASE] joint target deg={np.round(np.rad2deg(pinky_target), 2).tolist()}")
 
     def _start_blind_pose_rotation(self, now: float) -> None:
         self.use_fingers = [1, 2, 4]

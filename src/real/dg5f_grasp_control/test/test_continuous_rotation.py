@@ -262,11 +262,8 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         target = controller.continuous_rotation_pose_target
         self.assertEqual(controller.use_fingers, [1, 2, 3, 4])
         self.assertEqual(controller.continuous_rotation_phase, "blind_pinky_release")
-        trial = measured.copy()
-        trial[pinky] = target[pinky]
-        displacement = tip_position(trial, 5) - tip_position(measured, 5)
-        self.assertAlmostEqual(np.linalg.norm(displacement), .010, delta=.0005)
-        self.assertGreater(np.dot(displacement, tip_position(measured, 5) - controller.blind_pinky_reference_center), 0.)
+        self.assertAlmostEqual(target[pinky[0]], measured[pinky[0]]-np.deg2rad(7.))
+        np.testing.assert_allclose(target[pinky[1:]], controller.pose_type_targets[5][pinky[1:]])
 
         self.finish_blind_motion(controller, (5,), 4.001)
         self.assertEqual(controller.use_fingers, [1, 2, 4])

@@ -110,22 +110,22 @@ at pre-grasp, and ENV does not use this avoidance path.
 The former sphere diameter/center estimator, its debug fields and UI feedback
 topics have been removed. Blind continuous rotation captures the first settled
 5F joint pose directly, then advances between release/regrasp phases without
-shape-estimation waits. J1 release uses the configured fixed magnitude and
-existing direction ratios; no radius interpolation, sphere-height IK correction
-or sphere-height stop is applied. Tactile contact-point reporting and optional
+an added initial shape-estimation wait. Index/middle/ring release J1 uses the
+shortest PCA-center-to-virtual-contact 3D radius among those three fingers.
+Its equivalent diameter maps 55..75 mm to 8°..the configured upper angle
+(19° by default), clamped at the endpoints. The 9 mm tip correction is already
+in the virtual contacts. Initial and final post-pinky 5F captures cache the angle;
+existing direction ratios and all other release joints retain their paths.
+Sphere-height IK correction and sphere-height stops remain removed. Tactile contact-point reporting and optional
 missed-thumb-contact feedback remain independent of object shape.
 
-Pinky release caches the PCA ellipse center at each settled 5F grasp. At release,
-the current and pre-rotation FK endpoints define a line; the sign is chosen so
-its dot product with `(current_tip - cached_center)` is nonnegative. The target
-is `current_tip + blind_pinky_release_distance_m * outward_direction` (10 mm by
-default). One bounded J1..J4 IK solve, initialized from the current grasp, supplies
-the joint PD endpoint. Position residual must be at most 0.5 mm. There is no
-Cartesian path interpolation or repeated IK during motion. Missing references,
-coincident endpoints and unreachable targets re-engage 5F and latch
-`blind_pinky_release_error`; the ordinary velocity/time transition is otherwise
-unchanged. The cached center is a contact-layout proxy, and the endpoint rule
-does not guarantee collision-free motion or actual contact release.
+The first settled 5F joint configuration is saved as a copy. Pinky release
+uses its current J1 minus `blind_pinky_release_deg` (7 degrees), with J2..J4
+from the Pre-rotation pose (pose type 5), clipped to joint limits. Existing joint
+PD holds that target through the 3F rotation/alignment. The former 10 mm
+Cartesian IK and PCA-center-dependent release gate are removed. Re-enabling
+5F releases pinky position PD and resumes the ordinary Jacobian-transpose grasp
+policy. The post-regrasp five-sample slope stability requirement is unchanged.
 
 The web Rotation button and the real/simulation angle-topic adapters now use
 **2F..5F thumb-pair rotation**. The command is a signed relative angle, limited by

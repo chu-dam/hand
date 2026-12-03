@@ -21,7 +21,6 @@ grasp_real:
     continuous_rotation_move_sec: 0.28
     blind_rotation_grasp_settle_sec: 0.50
     blind_pinky_regrasp_sec: 0.50
-    blind_pinky_release_distance_m: 0.010
     blind_motion_min_sec: 0.08
     blind_motion_stable_sec: 0.08
     blind_joint_velocity_threshold_rad_s: 0.05
@@ -30,7 +29,7 @@ grasp_real:
     blind_finger_release_deg: 8.0
     blind_middle_release_deg: 2.0
     blind_forward_middle_j3_release_deg: 5.0
-    blind_pinky_release_deg: 8.0
+    blind_pinky_release_deg: 7.0
     blind_finger_j1_release_deg: 19.0
     blind_thumb_j1_target_rad: 0.1168
     blind_thumb_j2_target_rad: -1.6596

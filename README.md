@@ -286,19 +286,20 @@ MuJoCo를 source tree에서 직접 실행하면 `src/real/dg5f_grasp_control`을
 index/middle/ring/pinky 순차 release/regrasp`를 반복하고, `false`로 중지합니다.
 Blind 연속 회전은 구 지름·중심 추정을 사용하지 않습니다. 첫 5F 파지가 안정되면
 그 관절 자세를 저장하고 중지 해제로 진행하며, 이후 재파지 완료 시 다음 해제 단계로
-바로 넘어갑니다. 구 추정 대기, 반지름별 J1 보간, 구 중심 높이 기반 IK 보정과
-구 중심 높이 범위에 따른 자동 종료는 제거했습니다. 검지·중지·약지 J1 기본값은
-`blind_finger_j1_release_deg=19°`이며 기존 방향별 비율을 유지합니다.
+바로 넘어갑니다. 구 추정 대기, 구 중심 높이 기반 IK 보정과
+구 중심 높이 범위에 따른 자동 종료는 제거했습니다. 검지·중지·약지 재파지 J1은
+PCA 중심에서 세 가상 접촉점까지의 최소 3D 거리를 이용해 크기별로 조절합니다.
+대체 지름 55~75 mm를 8~19°로 보간하고 범위 밖에서는 끝값으로 제한합니다.
+9 mm 팁 보정은 가상 접촉점에 이미 포함되어 다시 빼지 않습니다. 초기/최종 5F에서
+저장한 값을 다음 최종 추정까지 유지하며 기존 방향별 비율을 사용합니다.
+유효한 크기가 없으면 `blind_finger_j1_release_deg=19°`를 사용합니다.
 PCA 타원 시각화와 Rotation 버튼의 타원 기준 회전은 그대로 사용합니다.
-새끼 해제는 첫 5F 안정 파지와 각 5F 재파지 완료 때 저장한 PCA 타원 중심을 사용합니다.
-해제 직전 FK 끝점과 pre-rotation 자세의 FK 끝점이 만드는 직선에서, 현재점 기준
-PCA 중심과 멀어지는 방향을 선택해 10 mm 목표점을 생성합니다. 이 목표점만 J1~J4
-관절 제한 내에서 한 번 IK로 풀어 joint PD에 전달하며 직선 경로는 강제하지 않습니다.
-`blind_pinky_release_distance_m=0.010`으로 거리를 조절합니다. IK 시작값은 현재
-파지각이며 위치 잔차 0.5 mm 이내의 해만 사용합니다. 중심·방향이 없거나 목표가
-도달 불가능하면 5F 파지로 돌아가 `blind_pinky_release_error`에서 대기합니다.
-이후 단계 전환은 기존 속도·시간 조건을 유지하며, 10 mm는 실제 접촉 해제 측정값이 아닌
-FK 목표입니다. 구름·미끄럼과 이동 중 간섭은 별도로 확인해야 합니다.
+최초 안정된 5F 관절값은 복사해 저장합니다. 새끼 해제 목표는 떼기 직전 J1에서
+`blind_pinky_release_deg=7°`를 빼고, J2~J4는 Pre-rotation 자세(pose type 5)의
+값을 사용합니다. 관절 제한으로 목표를 제한한 뒤 기존 joint PD로 이동하고,
+3F 회전·정렬 동안 유지합니다. 이전 10 mm 이격 IK와 PCA 중심에 따른 해제 조건은
+사용하지 않습니다. 5F 복귀 시 새끼의 해제 PD를 해제하고 기존 Jacobian-transpose
+파지 제어로 다시 잡습니다. 이후 5개 slope 안정화 조건은 그대로 유지합니다.
 구 관련 필드를 제거한 `GraspDebug` 메시지를 사용하므로 변경 후 ROS 제어 노드와
 rosbridge를 재시작하고 웹 UI를 새로고침해야 합니다.
 
@@ -492,6 +493,18 @@ contact offsets can bias the estimate. No spherical-center estimator is used.
 The fit uses five unique virtual contacts, not six independent triangle samples.
 
 ### Slope-based blind regrasp X feedback
+
+The index/middle/ring release J1 angle also uses the cached virtual-contact
+size. Let `r` be the shortest 3D distance from the PCA center to these three
+virtual contacts. At the default upper angle of 19°, the degree formula is
+`clip(1.1*r_mm - 22.25, 8, 19)`, equivalent to diameter 55..75 mm → 8..19°.
+Implementation compares squared distances before taking a single square root
+and caches the angle, so individual finger releases only read the result.
+The 9 mm tip offset is already in the virtual contacts and is not subtracted
+again. Initial and accepted post-pinky 5F captures update it; intermediate
+grasps leave it frozen. Missing geometry falls back to the configured J1 angle.
+Existing forward/reverse signs, ring-forward 0.6 and index-reverse 0.7 ratios,
+other joint release angles, thumb targets and pinky release IK are preserved.
 
 At the existing settled 5F capture points, the controller calculates the PCA
 center, the 5 mm thumb extension, 9 mm virtual-contact offsets and radius slope.
