@@ -18,7 +18,7 @@ grasp_real:
     debug_frame_id: link_base
     debug_publish_hz: 20.0
     surface_feedback_enabled: true
-    surface_feedback_target_slope: 0.13
+    surface_feedback_target_slope: 0.0
     surface_feedback_positive_mm: 15.0
     surface_feedback_negative_mm: 17.0
     surface_feedback_max_offset_m: 0.004

@@ -441,6 +441,19 @@ npm run dev
 
 ### Current-grasp local surface estimate (UI experiment)
 
+The 3D scene shows a blue translucent local surface patch with contour lines,
+using the current PCA ellipse plane/normal and ellipse aspect ratio. It spans
+only observed normal heights with open ends, not the full object.
+`HIDE SURFACE` / `SHOW SURFACE` toggles the overlay. The patch updates live
+during valid 5F grasps and hides without a finite model. The separate preview
+has height exaggeration fixed at 10× and a taper exaggeration slider (1–20×,
+default 5×). Exaggeration affects this isolated display only.
+
+The restored in/out badge and control feedback instead use the final cached
+**local-X circular-model slope**, with target 0.0. Preview and feedback remain
+different models as at the requested restore point. The later PCA area-feedback
+experiment and the pre-middle estimation gate have been removed.
+
 The scene panel fits five virtual contact points derived from the current FK
 fingertips once each. It no longer
 requires reference capture or a before/after height change. All five fingers
@@ -465,8 +478,8 @@ five points as a tapered circular envelope, even with zero residual. This
 counterexample is covered by the model tests. The fit does not locate an
 object center or a global maximum section.
 
-The scene displays only `out` when the fitted radius slope is below 0.13
-mm/mm, or `in` when it is at least 0.13. This is the user-selected display rule,
+The scene displays only `out` when the fitted radius slope is below 0.0
+mm/mm, or `in` when it is at least 0.0. This is the user-selected display rule,
 not the raw slope sign. The badge initially shows a stable estimate from the
 first 5F grasp, plus its signed IK target offset in mm. During an idle 5F grasp,
 five stable samples are collected once the joints stop; when a blind sequence
@@ -514,8 +527,8 @@ pinky/PCA center; they do not overwrite the final feedback slope or offset.
 Invalid samples clear the new sampling window and block advancement, while the
 previous final estimate remains displayed. Stopping clears the final estimate.
 
-With `e = slope - 0.13`, the requested offset is `15*e` mm when e is positive
-and `17*e` mm otherwise, clipped to ±4 mm. For example, slopes 0.23 and 0.03
+With `e = slope - 0.0`, the requested offset is `15*e` mm when e is positive
+and `17*e` mm otherwise, clipped to ±4 mm. For example, slopes +0.10 and -0.10
 request +1.50 mm and −1.70 mm respectively. Feedback is enabled by default;
 `surface_feedback_enabled` and the adjacent `surface_feedback_*` parameters in
 the common YAML control the gains, target and maximum offset.

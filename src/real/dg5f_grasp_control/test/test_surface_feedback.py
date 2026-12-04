@@ -26,8 +26,8 @@ class SurfaceFeedbackTest(unittest.TestCase):
         return controller
 
     def test_asymmetric_mm_gains_and_four_mm_limit(self):
-        for slope, expected in [(.23, .0015), (.03, -.0017), (.13, 0.),
-                                 (.14, .00015), (.39, .0039), (.43, .004), (10., .004), (-10., -.004)]:
+        for slope, expected in [(.1, .0015), (-.1, -.0017), (0., 0.),
+                                 (.01, .00015), (.26, .0039), (.3, .004), (10., .004), (-10., -.004)]:
             self.assertAlmostEqual(slope_to_offset(slope, self.cfg), expected)
         for invalid in (None, np.nan, np.inf):
             self.assertEqual(slope_to_offset(invalid, self.cfg), 0.)
@@ -88,10 +88,10 @@ class SurfaceFeedbackTest(unittest.TestCase):
         controller = self.controller()
         with patch("dg5f_grasp_control.grasp_controller.radius_slope", return_value=.03):
             controller._capture_blind_pinky_center()
-        self.assertAlmostEqual(controller.surface_feedback_offset_m, -.0017)
+        self.assertAlmostEqual(controller.surface_feedback_offset_m, .00045)
         controller.use_fingers = [1, 2, 3]
         controller._capture_blind_pinky_center()
-        self.assertAlmostEqual(controller.surface_feedback_offset_m, -.0017)
+        self.assertAlmostEqual(controller.surface_feedback_offset_m, .00045)
         controller.use_fingers = [1, 2, 3, 4, 5]
         with patch("dg5f_grasp_control.grasp_controller.radius_slope", return_value=None):
             controller._capture_blind_pinky_center()
@@ -149,7 +149,7 @@ class SurfaceFeedbackTest(unittest.TestCase):
                 controller._process_continuous_rotation(1.2)
                 advance.assert_called_once_with(3, 1.2, capture=False)
                 self.assertAlmostEqual(controller.surface_feedback_slope, .134)
-                self.assertAlmostEqual(controller.surface_feedback_offset_m, .00006)
+                self.assertAlmostEqual(controller.surface_feedback_offset_m, .00201)
                 self.assertTrue(controller.surface_feedback_final_valid)
         controller = self.controller()
         controller.continuous_rotation_active = True
@@ -203,7 +203,7 @@ class SurfaceFeedbackTest(unittest.TestCase):
         with patch("dg5f_grasp_control.grasp_controller.radius_slope", return_value=None):
             self.assertFalse(controller._surface_slope_stable(2.35))
         self.assertEqual(len(controller.surface_feedback_samples), 0)
-        self.assertEqual(controller.surface_feedback_offset_m, 0.)
+        self.assertAlmostEqual(controller.surface_feedback_offset_m, .00195)
         controller.cancel_continuous_rotation()
         self.assertEqual(len(controller.surface_feedback_samples), 0)
 
@@ -214,13 +214,13 @@ class SurfaceFeedbackTest(unittest.TestCase):
             for i in range(5):
                 controller._surface_slope_stable(1.+i*.05)
         self.assertTrue(controller.surface_feedback_final_valid)
-        self.assertAlmostEqual(controller.surface_feedback_offset_m, .003525)
+        self.assertAlmostEqual(controller.surface_feedback_offset_m, .004)
         controller.surface_feedback_applied_m[1] = .0029
         controller.surface_feedback_applied_valid[1] = True
         with patch("dg5f_grasp_control.grasp_controller.radius_slope", return_value=-.065):
             controller._capture_blind_pinky_center()
         self.assertAlmostEqual(controller.surface_feedback_slope, .365)
-        self.assertAlmostEqual(controller.surface_feedback_offset_m, .003525)
+        self.assertAlmostEqual(controller.surface_feedback_offset_m, .004)
         self.assertAlmostEqual(controller.surface_feedback_applied_m[1], .0029)
         self.assertTrue(controller.surface_feedback_applied_valid[1])
         controller._start_blind_regrasp(3, 2.)
@@ -230,7 +230,7 @@ class SurfaceFeedbackTest(unittest.TestCase):
                 self.assertAlmostEqual(controller.surface_feedback_slope, .365)
             self.assertTrue(controller._surface_slope_stable(2.2))
         self.assertAlmostEqual(controller.surface_feedback_slope, -.065)
-        self.assertAlmostEqual(controller.surface_feedback_offset_m, -.003315)
+        self.assertAlmostEqual(controller.surface_feedback_offset_m, -.001105)
         self.assertFalse(np.any(controller.surface_feedback_applied_valid))
         controller.cancel_continuous_rotation()
         self.assertFalse(controller.surface_feedback_final_valid)
@@ -245,7 +245,7 @@ class SurfaceFeedbackTest(unittest.TestCase):
                 self.assertFalse(controller.surface_feedback_final_valid)
             controller.step(self.q, np.zeros(20), 1.2)
             self.assertTrue(controller.surface_feedback_final_valid)
-            self.assertAlmostEqual(controller.surface_feedback_offset_m, .0015)
+            self.assertAlmostEqual(controller.surface_feedback_offset_m, .00345)
             self.assertEqual(controller.continuous_rotation_phase, "idle")
             self.assertFalse(controller.continuous_rotation_active)
             slope.return_value = -.065

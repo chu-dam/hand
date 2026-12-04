@@ -16,7 +16,11 @@ import {
 import { DEMO_ROTATION_MATRIX, DOWNWARD_ROTATION_MATRIX, IDENTITY_ROTATION_MATRIX } from "../ros/frames";
 import { pcaSectionFromDebug } from "../ros/pcaGeometry";
 import TriangleHeightPanel from "./TriangleHeightPanel";
+import SurfacePreview from "./SurfacePreview";
 import { virtualContactsFromDebug } from "../ros/virtualContacts";
+import { surfaceFrameFromSection, fitInSurfaceFrame, surfacePositionsToHand, type SurfaceFrame } from "../ros/fixedSurfaceFrame";
+import { surfaceFitFromDebug } from "../ros/localSurfaceFit";
+import { LOCAL_SURFACE_INDICES, SURFACE_VERTEX_COUNT, localSurfacePositions, localSurfaceGrid as buildSurfaceGrid } from "../ros/localSurfaceGeometry";
 
 const EXPECTED_JOINTS = new Set(
   Array.from({ length: 5 }, (_, fingerIndex) =>
@@ -66,6 +70,8 @@ interface DebugOverlay {
   estimatedSection: THREE.LineLoop;
   estimatedCenter: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>;
   virtualContacts: THREE.Mesh<THREE.SphereGeometry, THREE.MeshBasicMaterial>[];
+  localSurface: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+  localSurfaceGrid: THREE.LineSegments;
 }
 
 function assetUrl(path: string): string {
@@ -162,6 +168,20 @@ function createDebugOverlay(): DebugOverlay {
     group.add(marker);
     return marker;
   });
+  const surfaceGeometry = new THREE.BufferGeometry();
+  surfaceGeometry.setAttribute("position", new THREE.Float32BufferAttribute(new Float32Array(SURFACE_VERTEX_COUNT*3), 3));
+  surfaceGeometry.setIndex(LOCAL_SURFACE_INDICES);
+  const localSurface = new THREE.Mesh(surfaceGeometry, new THREE.MeshBasicMaterial({
+    color: 0x38bdf8, transparent: true, opacity: .22, side: THREE.DoubleSide, depthTest: true, depthWrite: false,
+  }));
+  localSurface.name = "debug-live-local-surface-fit";
+  localSurface.visible = false;
+  const localSurfaceGrid = new THREE.LineSegments(
+    new THREE.BufferGeometry().setAttribute("position", new THREE.Float32BufferAttribute(buildSurfaceGrid(new Float32Array(SURFACE_VERTEX_COUNT*3)), 3)),
+    new THREE.LineBasicMaterial({ color: 0x0284c7, transparent: true, opacity: .65, depthTest: true, depthWrite: false }),
+  );
+  localSurfaceGrid.visible = false;
+  group.add(localSurface, localSurfaceGrid);
   return {
     forces,
     geometricCentroid,
@@ -169,6 +189,8 @@ function createDebugOverlay(): DebugOverlay {
     estimatedSection,
     estimatedCenter,
     virtualContacts,
+    localSurface,
+    localSurfaceGrid,
   };
 }
 
@@ -249,6 +271,8 @@ function addOverlayToFrame(frame: THREE.Group, overlay: DebugOverlay) {
     overlay.virtualCentroid,
     overlay.estimatedSection,
     overlay.estimatedCenter,
+    overlay.localSurface,
+    overlay.localSurfaceGrid,
   );
 }
 
@@ -259,9 +283,27 @@ function updateDebugOverlay(
   worldOrientationAvailable: boolean,
   presentationMode = false,
   contactDebug: GraspDebugMessage | null = null,
+  showSurface = true,
+  surfaceFrame: SurfaceFrame | null = null,
 ): void {
   const frameMatches = debug?.header.frame_id === "link_base";
   const showWorldOverlay = frameMatches && worldOrientationAvailable;
+  const fit = surfaceFrame ? fitInSurfaceFrame(contactDebug, surfaceFrame) : surfaceFitFromDebug(contactDebug);
+  const model = showWorldOverlay && showSurface ? fit.model : undefined;
+  const modelPositions = model ? localSurfacePositions(model) : null;
+  const surface = modelPositions && surfaceFrame ? surfacePositionsToHand(modelPositions, surfaceFrame) : modelPositions;
+  overlay.localSurface.visible = surface !== null;
+  overlay.localSurfaceGrid.visible = surface !== null;
+  if (surface) {
+    const positions = overlay.localSurface.geometry.getAttribute("position");
+    (positions.array as Float32Array).set(surface);
+    positions.needsUpdate = true;
+    overlay.localSurface.geometry.computeBoundingSphere();
+    const lines = overlay.localSurfaceGrid.geometry.getAttribute("position");
+    (lines.array as Float32Array).set(buildSurfaceGrid(surface));
+    lines.needsUpdate = true;
+    overlay.localSurfaceGrid.geometry.computeBoundingSphere();
+  }
 
   overlay.virtualContacts.forEach((marker, index) => {
     const point = contactDebug?.fingertip_positions[index];
@@ -381,12 +423,20 @@ export function HandScene3D({
   const latestHandToWorldRotation = useRef(handToWorldRotation);
   const contacts = useMemo(() => virtualContactsFromDebug(debug, jointState, handSide), [debug, jointState, handSide]);
   const latestContacts = useRef(contacts);
+  const latestShowSurface = useRef(true);
+  const referenceFrame = useMemo(() => {
+    const section = pcaSectionFromDebug(debug);
+    return section && contacts ? surfaceFrameFromSection(section) : null;
+  }, [debug, contacts]);
+  const latestSurfaceFrame = useRef<SurfaceFrame | null>(null);
+  const uvnFit = useMemo(() => referenceFrame ? fitInSurfaceFrame(contacts?.debug ?? null, referenceFrame) : null, [contacts, referenceFrame]);
   const latestForceScale = useRef(16);
   const presentationModeRef = useRef(false);
   const renderRef = useRef<() => void>(() => undefined);
   const resetViewRef = useRef<() => void>(() => undefined);
   const [forceScale, setForceScale] = useState(16);
   const [presentationMode, setPresentationMode] = useState(false);
+  const [showSurface, setShowSurface] = useState(true);
   const [lastFullscreenCommand, setLastFullscreenCommand] = useState<
     "pre-grasp" | "5f" | "rotation" | null
   >(null);
@@ -427,6 +477,8 @@ export function HandScene3D({
         true,
         presentationMode,
         latestContacts.current?.debug ?? null,
+        latestShowSurface.current,
+        latestSurfaceFrame.current,
       );
     }
     renderRef.current();
@@ -453,6 +505,8 @@ export function HandScene3D({
         true,
         presentationModeRef.current,
         latestContacts.current?.debug ?? null,
+        latestShowSurface.current,
+        latestSurfaceFrame.current,
       );
     }
     renderRef.current();
@@ -462,6 +516,8 @@ export function HandScene3D({
     latestDebug.current = debug;
     latestContacts.current = contacts;
     latestForceScale.current = forceScale;
+    latestShowSurface.current = showSurface && referenceFrame !== null;
+    latestSurfaceFrame.current = referenceFrame;
     const overlay = overlayRef.current;
     if (!overlay) return;
     updateDebugOverlay(
@@ -471,9 +527,11 @@ export function HandScene3D({
       true,
       presentationModeRef.current,
       latestContacts.current?.debug ?? null,
+      latestShowSurface.current,
+      latestSurfaceFrame.current,
     );
     renderRef.current();
-  }, [debug, forceScale, contacts]);
+  }, [debug, forceScale, contacts, showSurface, referenceFrame]);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -550,6 +608,8 @@ export function HandScene3D({
       true,
       presentationModeRef.current,
       latestContacts.current?.debug ?? null,
+      latestShowSurface.current,
+      latestSurfaceFrame.current,
     );
 
     const render = () => renderer.render(scene, camera);
@@ -747,6 +807,8 @@ export function HandScene3D({
           true,
           presentationModeRef.current,
           latestContacts.current?.debug ?? null,
+          latestShowSurface.current,
+          latestSurfaceFrame.current,
         );
         render();
       },
@@ -898,6 +960,10 @@ export function HandScene3D({
           >
             DOWNWARD
           </button>
+          <button type="button" aria-pressed={showSurface} onClick={() => setShowSurface(value => !value)}
+            title="Live circular-section fit over the observed 5F contact heights; not a full object reconstruction.">
+            {showSurface ? "HIDE SURFACE" : "SHOW SURFACE"}
+          </button>
           {[
             [0, "FRICTION", "FRICTION_ONLY"],
             [1, "GRAVITY", "GRAVITY_ONLY"],
@@ -985,12 +1051,17 @@ export function HandScene3D({
           )}
         </div>
 
+        <SurfacePreview model={uvnFit?.model ?? null} frame={referenceFrame}
+          reason={uvnFit?.reason ?? "Waiting for a valid 5F PCA plane"} />
         <TriangleHeightPanel key={handSide} debug={debug} live={live}
           canCapture={live && controlsReady && !debug?.teaching_mode} />
         <div className="scene-help">Drag: rotate · Wheel: zoom · Right drag: pan</div>
       </div>
 
       <div className="scene-legend hand-scene-legend">
+        <span><i style={{ width: 13, height: 9, background: "#38bdf8", opacity: .7, border: "1px solid #0284c7" }} />
+          Local surface fit · live 5F · observed height range
+        </span>
         <span><i className="legend-model" />URDF hand · JointState</span>
         <span><i className="legend-dot cg" />Geometric centroid</span>
         <span><i className="legend-diamond" />Virtual centroid</span>

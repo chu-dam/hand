@@ -7,7 +7,7 @@ export default function TriangleHeightPanel({ debug, live, canCapture }: {
   const slope = debug.surface_feedback_slope;
   const offset = debug.surface_feedback_offset_m;
   if (slope === undefined || offset === undefined || !Number.isFinite(slope) || !Number.isFinite(offset)) return null;
-  const direction = slope < .13 ? "out" : "in";
+  const direction = slope < 0 ? "out" : "in";
   const mm = (value: number) => `${value >= 0 ? "+" : ""}${(value*1000).toFixed(3)}`;
   return <div className={`surface-direction-badge ${direction}`} role="status">
     <strong>{direction}</strong>

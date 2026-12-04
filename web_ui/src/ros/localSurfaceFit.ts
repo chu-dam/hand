@@ -1,5 +1,15 @@
 import { decodeFingerIds, type GraspDebugMessage, type Point3 } from "./types.ts";
 
+export interface LocalSurfaceModel {
+  referenceX: number;
+  centerY: number;
+  centerZ: number;
+  radiusSquared: number;
+  radiusSquaredSlope: number;
+  minX: number;
+  maxX: number;
+}
+
 interface SurfaceFit {
   direction: "+X" | "-X" | "Unclear";
   reason: string;
@@ -8,6 +18,7 @@ interface SurfaceFit {
   lowRadiusMm?: number;
   highRadiusMm?: number;
   radiusSlope?: number;
+  model?: LocalSurfaceModel;
 }
 
 // Four-column least squares, with column scaling and QR instead of normal equations.
@@ -61,7 +72,13 @@ export function fitLocalSurface(points: Point3[] | null): SurfaceFit {
     const error = Math.hypot(y-cy, z-cz)-Math.sqrt(rSquared+k*x);
     return sum+error*error;
   }, 0)/5);
-  const metrics = { spanMm, rmsMm, lowRadiusMm, highRadiusMm, radiusSlope: k/(2*radius) };
+  // Mesh parameters use hand-local meters; keep the fitted coefficients unchanged.
+  const model: LocalSurfaceModel = {
+    referenceX: origin[0]/1000, centerY: (origin[1]+cy)/1000, centerZ: (origin[2]+cz)/1000,
+    radiusSquared: rSquared/1e6, radiusSquaredSlope: k/1000,
+    minX: (origin[0]+minX)/1000, maxX: (origin[0]+maxX)/1000,
+  };
+  const metrics = { spanMm, rmsMm, lowRadiusMm, highRadiusMm, radiusSlope: k/(2*radius), model };
   const angles = local.map(([, y, z]) => Math.atan2(z-cz, y-cy)).sort((a, b) => a-b);
   const gaps = angles.map((a, i) => (i < 4 ? angles[i+1] : angles[0]+2*Math.PI)-a);
   if (Math.max(...gaps) > Math.PI+.05) return reject("Fingertips do not surround the fitted YZ center.", metrics);

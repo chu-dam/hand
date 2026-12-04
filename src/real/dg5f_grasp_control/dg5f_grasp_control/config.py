@@ -24,7 +24,7 @@ class RuntimeConfig:
     hand_limit: float = 7.5
     log_dt: float = 0.25
     surface_feedback_enabled: bool = True
-    surface_feedback_target_slope: float = 0.13
+    surface_feedback_target_slope: float = 0.0
     surface_feedback_positive_mm: float = 15.0
     surface_feedback_negative_mm: float = 17.0
     surface_feedback_max_offset_m: float = 0.004

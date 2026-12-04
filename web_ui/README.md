@@ -339,3 +339,46 @@ Force scale의 단위는 `mm/N`이고 화면의 화살표 길이만 바뀌며 co
 
 브라우저용 URDF와 mesh는 `public/robot/dg5f_s_description/`에 포함되어 production
 build에서도 ROS package 경로와 무관하게 로드됩니다.
+
+#### PCA-plane surface preview (UI experiment)
+
+The surface now follows the same **current PCA ellipse plane** drawn in the hand
+scene. Its normal is the height direction, oriented toward hand +X. The plane,
+origin and ellipse aspect ratio update with each valid 5F grasp; no initial UVN
+frame is held fixed. The removed comparison table and reference-save controls
+are replaced with an isolated 3D surface preview. The preview has orbit/zoom
+controls and an orange arrow indicating the PCA plane normal.
+
+`Height exaggeration` (fixed at 10×) stretches only the normal direction in this isolated
+preview, about the middle of the observed height interval. It does not change
+the fitted coefficients, the surface in the main hand view, or any feedback.
+Cross-section dimensions retain the current PCA ellipse aspect ratio. The
+existing four-parameter fit is performed after area-preserving ellipse
+normalization. The main surface and preview hide when the current 5F data cannot
+support a fit, including less than 2 mm normal-height variation.
+
+This remains a local fixed-aspect-ratio elliptical-section approximation over
+observed heights, not a full object reconstruction.
+
+The isolated preview has a `Taper exaggeration` slider (1–20×, initially 5×).
+It scales radius deviations about the fitted radius at the midpoint of the
+observed interval, preserving PCA aspect ratio. Exaggeration is limited to
+keep the smaller radius at least 5% of the midpoint radius. Thick contours mark
+the smaller end blue and the larger end red. Height exaggeration is fixed at
+10×. The header shows live PCA-normal slope, actual equivalent diameter
+difference and an applied-scale limit if needed; explanatory legends remain.
+
+The UI/control behavior has been restored to the version at the fixed-height
+request: the in/out badge uses **final local-X radius slope** with threshold
+0.0, and displays the cached signed IK target in mm. Positive slope is `in`
+and requests `15*slope` mm; negative is `out` and requests `17*slope` mm, capped
+at ±4 mm. Initial idle 5F collects one stable final estimate; subsequent final
+updates use the original post-rotation pinky-regrasp gate: 5 samples at 50 ms,
+each within ±0.006 of their mean. Direct blind initial settle retains its
+original capture behavior. Intermediate captures do not overwrite the final.
+
+The PCA area-difference model, percentage target/gain, and separate pre-middle
+wait stage are removed. The preview is a live visualization and does not drive
+feedback. The two additional area-experiment ROS message fields were removed;
+restart controller and rosbridge together after rebuilding interfaces/controller,
+and refresh the UI so both use the restored message schema.
