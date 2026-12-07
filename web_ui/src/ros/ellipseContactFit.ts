@@ -46,7 +46,8 @@ function solve(matrix: number[][], values: number[]): number[] | null {
 
 export function fitEllipseContacts(points: Point2[], initialA: number, initialB: number, tipRadius: number) {
   if (points.length !== 5 || !points.flat().every(Number.isFinite)
-    || ![initialA, initialB, tipRadius].every((v) => Number.isFinite(v) && v > 0)) return null;
+    || ![initialA, initialB].every((v) => Number.isFinite(v) && v > 0)
+    || !Number.isFinite(tipRadius) || tipRadius < 0) return null;
   const scale = Math.max(initialA, initialB);
   const samples = points.map(([x, y]) => [x / scale, y / scale]);
   const radius = tipRadius / scale;
@@ -89,7 +90,7 @@ export function fitEllipseContacts(points: Point2[], initialA: number, initialB:
     }
   }
   const rms = Math.sqrt(cost(residual) / 5) * scale;
-  if (!Number.isFinite(rms) || rms > 0.001 || residual.some((r) => r + radius <= 0)) return null;
+  if (!Number.isFinite(rms) || rms > 0.001 || (tipRadius > 0 && residual.some((r) => r + radius <= 0))) return null;
   return {
     center: [parameters[0] * scale, parameters[1] * scale] as Point2,
     a: Math.exp(parameters[2]) * scale,

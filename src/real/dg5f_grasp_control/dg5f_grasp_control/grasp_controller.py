@@ -934,10 +934,10 @@ class GraspController:
         if group == (5,):
             for finger in range(1, 5):
                 indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
-                target[indices] = self.pose_type_targets[5][indices]
+                target[indices] = self.pose_type_targets[self.pose_type][indices]
         elif group == (3,):
             pinky_j1 = int(FINGER_JOINT_INDEX[5][0])
-            target[pinky_j1] = self.pose_type_targets[5][pinky_j1]
+            target[pinky_j1] = self.pose_type_targets[self.pose_type][pinky_j1]
         for finger in group:
             if finger in (2, 3, 4):
                 joint_1 = int(FINGER_JOINT_INDEX[finger][0])
@@ -1105,33 +1105,32 @@ class GraspController:
         if self.continuous_rotation_phase.startswith("continuous_release_"):
             if elapsed >= float(self.cfg.continuous_rotation_release_sec):
                 if self.continuous_rotation_group_index == 3:
-                    self.continuous_rotation_group_index = 0
-                    self._start_continuous_release(now)
+                    self._advance_continuous_group(now)
                 else:
                     self._start_continuous_move(now)
             return
         if self.continuous_rotation_phase.startswith("continuous_move_"):
             if elapsed < float(self.cfg.continuous_rotation_move_sec):
                 return
-            self.continuous_rotation_group_index += 1
-            self._start_continuous_release(now)
+            self._advance_continuous_group(now)
             return
 
+    def _advance_continuous_group(self, now: float) -> None:
+        if self.blind_direction_change_pending:
+            self._apply_blind_direction_change()
+        self.continuous_rotation_group_index = (
+            self.continuous_rotation_group_index + self.blind_rotation_direction
+        ) % len(CONTINUOUS_ROTATION_GROUPS)
+        self._start_continuous_release(now)
+
     def start_continuous_rotation(self, now: float) -> bool:
-        if (
-            self.cfg.hand_side == "right"
-            and (
-                (
-                    self.pose_type == 6
-                    and self.state == "PRE_GRASP_POSE"
-                )
-                or (
-                    self.pose_type in (5, 6)
-                    and self.state == "GROPED_GRASP"
-                    and self.active_finger_count == 5
-                )
-            )
-        ):
+        if (self.cfg.hand_side != "right" or self.pose_type not in (5, 6)
+                or not (self.state == "PRE_GRASP_POSE" or
+                        (self.state == "GROPED_GRASP" and self.active_finger_count == 5))):
+            self._log("[CONTINUOUS_ROTATION] ignored: requires right-hand Pre-rotation or Pre-rotation 2")
+            return False
+        pose_type = self.pose_type
+        if self.state == "GROPED_GRASP":
             self.blind_direction_change_pending = False
             self.blind_rotation_direction = 1
             self.blind_reverse_base_q = None
@@ -1143,19 +1142,11 @@ class GraspController:
             self.continuous_rotation_active = True
             self._set_continuous_rotation_phase("blind_grasp_settle", now)
             return True
-        if (
-            self.cfg.hand_side != "right"
-            or self.state != "PRE_GRASP_POSE"
-            or self.pose_type != 5
-        ):
-            self._log(
-                "[CONTINUOUS_ROTATION] ignored: requires right-hand "
-                "PRE_GRASP_POSE with pose_type=5"
-            )
-            return False
         self.continuous_rotation_active = True
+        self.blind_rotation_direction = 1
+        self.blind_direction_change_pending = False
         self.continuous_rotation_group_index = 0
-        self.continuous_rotation_pose_target = self.pose_type_targets[5].copy()
+        self.continuous_rotation_pose_target = self.pose_type_targets[pose_type].copy()
         self._start_continuous_release(now)
         return True
 
@@ -3587,7 +3578,6 @@ class GraspController:
             pre_rotation = (
                 self.cfg.hand_side == "right" and self.pose_type in (5, 6)
             )
-            blind_grasp_pre_rotation = pre_rotation and self.pose_type == 6
             pose_target = (
                 self.continuous_rotation_pose_target
                 if self.continuous_rotation_active
@@ -3598,16 +3588,12 @@ class GraspController:
                 self.hand_q,
                 qdot,
                 kp=(
-                    self.cfg.blind_grasp_pre_rotation_pose_kp
-                    if blind_grasp_pre_rotation
-                    else self.cfg.pre_rotation_pose_kp
+                    self.cfg.pre_rotation_pose_kp
                     if pre_rotation
                     else self.cfg.pose_kp
                 ),
                 kd=(
-                    self.cfg.blind_grasp_pre_rotation_pose_kd
-                    if blind_grasp_pre_rotation
-                    else self.cfg.pre_rotation_pose_kd
+                    self.cfg.pre_rotation_pose_kd
                     if pre_rotation
                     else self.cfg.pose_kd
                 ),
@@ -3617,7 +3603,7 @@ class GraspController:
                     else self.cfg.pose_pd_limit
                 ),
             )
-            if pre_rotation and not blind_grasp_pre_rotation:
+            if pre_rotation:
                 pinky_j1 = int(FINGER_JOINT_INDEX[5][0])
                 pinky_tau, _ = pose_pd(
                     [pose_target[pinky_j1]],

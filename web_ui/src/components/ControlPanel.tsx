@@ -24,7 +24,7 @@ const POSE_OPTIONS = [
 const RIGHT_POSE_OPTIONS = [
   ...POSE_OPTIONS,
   { value: 5, label: "Pre-rotation" },
-  { value: 6, label: "Pre-rotation (Blind Grasping)" },
+  { value: 6, label: "Pre-rotation 2" },
 ];
 
 const MANIPULATION_GRASP_TYPES = new Set([1, 2, 3, 4, 5]);
@@ -204,7 +204,7 @@ export function ControlPanel({
     && (
       continuousRotationActive
       || (
-        debug?.pose_type === 5
+        (debug?.pose_type === 5 || debug?.pose_type === 6)
         && (
           debug?.controller_state === "PRE_GRASP_POSE"
           || (
@@ -213,30 +213,6 @@ export function ControlPanel({
           )
         )
       )
-    )
-  );
-  const blindGraspContinuousRotationAvailable = (
-    handSide === "right"
-    && ready
-    && !teaching
-    && !continuousRotationActive
-    && debug?.pose_type === 6
-    && (
-      debug?.controller_state === "PRE_GRASP_POSE"
-      || (
-        debug?.controller_state === "GROPED_GRASP"
-        && debug?.grasp_type === 5
-      )
-    )
-  );
-  const blindDirectionAvailable = (
-    handSide === "right"
-    && ready
-    && !teaching
-    && (debug?.pose_type === 5 || debug?.pose_type === 6)
-    && (
-      continuousRotationActive
-      || debug?.controller_state === "GROPED_GRASP"
     )
   );
   const rotationDirection = !rotationDegreesValid
@@ -636,6 +612,7 @@ export function ControlPanel({
               </button>
             </div>
           </div>
+          <div className="continuous-rotation-row">
           <button
             className="secondary-wide apply-button"
             disabled={!continuousRotationAvailable}
@@ -643,7 +620,7 @@ export function ControlPanel({
               ? continuousRotationActive
                 ? "Stop continuous rotation"
                 : "Start continuous rotation"
-              : "Available in right-hand Pre-rotation or its active 5F grasp"}
+              : "Available in right-hand Pre-rotation / Pre-rotation 2 or its active 5F grasp"}
             onClick={() => report(
               onContinuousRotation(!continuousRotationActive),
               continuousRotationActive
@@ -655,31 +632,12 @@ export function ControlPanel({
               ? "Stop continuous rotation"
               : "Continuous rotation"}
           </button>
-          <div className="blind-regrasp-row">
-            <button
-              className="secondary-wide apply-button"
-              disabled={!blindGraspContinuousRotationAvailable}
-              title={blindGraspContinuousRotationAvailable
-                ? "Run middle, index+ring, thumb, then pinky release sequence"
-                : "Available in right-hand Blind Pre-rotation or its active 5F grasp"}
-              onClick={() => report(
-                onContinuousRotation(true),
-                "Blind regrasp sequence 시작 요청을 전송했습니다.",
-              )}
-            >
-              Blind regrasp sequence
-            </button>
-            <button
-              className="blind-direction-button"
-              type="button"
-              disabled={!blindDirectionAvailable}
-              title="Toggle rotation direction"
-              aria-label="Toggle rotation direction"
-              onClick={() => onBlindDirectionToggle()}
-            >
-              ↔
-            </button>
+          <button type="button" className="rotation-direction-button"
+            disabled={!continuousRotationAvailable || !continuousRotationActive}
+            title="Reverse sequence after the current group" aria-label="Toggle rotation direction"
+            onClick={onBlindDirectionToggle}>↔</button>
           </div>
+
         </div>
 
         <div className="control-section">

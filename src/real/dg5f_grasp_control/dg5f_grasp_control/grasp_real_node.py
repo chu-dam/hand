@@ -497,7 +497,7 @@ class GraspRealRunner:
                 else:
                     self.node.get_logger().warn(
                         "Continuous rotation requires right-hand "
-                        "Pre-rotation, Blind Pre-rotation, or its active 5F grasp."
+                        "Pre-rotation, Pre-rotation 2, or its active 5F grasp."
                     )
             else:
                 self.controller.stop_continuous_rotation(now)

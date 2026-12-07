@@ -13,7 +13,7 @@ export interface PcaSection {
   fitRms: number;
 }
 
-export function fitPcaSection(points: Point3[]): PcaSection | null {
+export function fitPcaSection(points: Point3[], tipRadius = FINGERTIP_RADIUS_M): PcaSection | null {
   if (points.length !== 5 || points.some((p) => ![p.x, p.y, p.z].every(Number.isFinite))) return null;
   const center = points.reduce((c, p) => ({ x: c.x + p.x / 5, y: c.y + p.y / 5, z: c.z + p.z / 5 }), { x: 0, y: 0, z: 0 });
   const covariance = Array.from({ length: 3 }, () => [0, 0, 0]);
@@ -64,7 +64,7 @@ export function fitPcaSection(points: Point3[]): PcaSection | null {
     (p.x - center.x) * u.x + (p.y - center.y) * u.y + (p.z - center.z) * u.z,
     (p.x - center.x) * v.x + (p.y - center.y) * v.y + (p.z - center.z) * v.z,
   ]);
-  const fit = fitEllipseContacts(projected, Math.sqrt(2 * majorVariance), Math.sqrt(2 * minorVariance), FINGERTIP_RADIUS_M);
+  const fit = fitEllipseContacts(projected, Math.sqrt(2 * majorVariance), Math.sqrt(2 * minorVariance), tipRadius);
   if (!fit) return null;
   const angle = fit.angle + (fit.b > fit.a ? Math.PI / 2 : 0);
   const c = Math.cos(angle), s = Math.sin(angle);

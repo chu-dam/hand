@@ -97,3 +97,16 @@ assert.equal(pcaSectionFromDebug(null), null);
 const start = performance.now();
 for (let i = 0; i < 100; i += 1) fitPcaSection(points);
 console.log(`PCA/contact fitting checks passed (${((performance.now() - start) / 100).toFixed(2)} ms/fit)`);
+
+// Surface contacts are already corrected: zero tip radius must recover their dimensions.
+const surfacePoints = angles.map(t => Object.fromEntries(["x", "y", "z"].map(key => [key,
+  center[key]+axisU[key]*.04*Math.cos(t)+axisV[key]*.02*Math.sin(t)])));
+const surfaceSection = fitPcaSection(surfacePoints, 0);
+assert(surfaceSection);
+close(surfaceSection.major, .04);
+close(surfaceSection.minor, .02);
+for (const key of ["x", "y", "z"]) close(surfaceSection.center[key], center[key]);
+assert(surfaceSection.fitRms < 1e-6);
+assert.equal(fitPcaSection(surfacePoints, -.009), null);
+assert.equal(fitPcaSection(surfacePoints, NaN), null);
+console.log("Surface-point PCA checks passed: no repeated fingertip-radius subtraction");

@@ -14,9 +14,10 @@ import {
   type RotationMatrix3,
 } from "../ros/types";
 import { DEMO_ROTATION_MATRIX, DOWNWARD_ROTATION_MATRIX, IDENTITY_ROTATION_MATRIX } from "../ros/frames";
-import { pcaSectionFromDebug } from "../ros/pcaGeometry";
+import { pcaSectionFromDebug, type PcaSection } from "../ros/pcaGeometry";
 import TriangleHeightPanel from "./TriangleHeightPanel";
 import SurfacePreview from "./SurfacePreview";
+import ContactSectionsPreview from "./ContactSectionsPreview";
 import { virtualContactsFromDebug } from "../ros/virtualContacts";
 import { surfaceFrameFromSection, fitInSurfaceFrame, surfacePositionsToHand, type SurfaceFrame } from "../ros/fixedSurfaceFrame";
 import { surfaceFitFromDebug } from "../ros/localSurfaceFit";
@@ -285,13 +286,15 @@ function updateDebugOverlay(
   contactDebug: GraspDebugMessage | null = null,
   showSurface = true,
   surfaceFrame: SurfaceFrame | null = null,
+  contactSection: PcaSection | null = null,
 ): void {
   const frameMatches = debug?.header.frame_id === "link_base";
   const showWorldOverlay = frameMatches && worldOrientationAvailable;
-  const fit = surfaceFrame ? fitInSurfaceFrame(contactDebug, surfaceFrame) : surfaceFitFromDebug(contactDebug);
+  const directSurface = debug?.pose_type === 6;
+  const fit = !directSurface && surfaceFrame ? fitInSurfaceFrame(contactDebug, surfaceFrame) : surfaceFitFromDebug(contactDebug);
   const model = showWorldOverlay && showSurface ? fit.model : undefined;
   const modelPositions = model ? localSurfacePositions(model) : null;
-  const surface = modelPositions && surfaceFrame ? surfacePositionsToHand(modelPositions, surfaceFrame) : modelPositions;
+  const surface = modelPositions && surfaceFrame && !directSurface ? surfacePositionsToHand(modelPositions, surfaceFrame) : modelPositions;
   overlay.localSurface.visible = surface !== null;
   overlay.localSurfaceGrid.visible = surface !== null;
   if (surface) {
@@ -355,8 +358,9 @@ function updateDebugOverlay(
     overlay.virtualCentroid.position.set(virtualPoint.x, virtualPoint.y, virtualPoint.z);
   }
 
-  const section = pcaSectionFromDebug(debug);
+  const section = debug?.pose_type === 6 ? contactSection : pcaSectionFromDebug(debug);
   overlay.estimatedSection.visible = showWorldOverlay && section !== null;
+  (overlay.estimatedSection.material as THREE.LineBasicMaterial).color.setHex(directSurface ? 0xb91c1c : 0x7c3aed);
   overlay.estimatedCenter.visible = overlay.estimatedSection.visible && !presentationMode;
   if (!section) return;
   const positions = overlay.estimatedSection.geometry.getAttribute("position");
@@ -425,8 +429,8 @@ export function HandScene3D({
   const latestContacts = useRef(contacts);
   const latestShowSurface = useRef(true);
   const referenceFrame = useMemo(() => {
-    const section = pcaSectionFromDebug(debug);
-    return section && contacts ? surfaceFrameFromSection(section) : null;
+    const section = debug?.pose_type === 6 ? null : contacts?.section;
+    return section ? surfaceFrameFromSection(section) : null;
   }, [debug, contacts]);
   const latestSurfaceFrame = useRef<SurfaceFrame | null>(null);
   const uvnFit = useMemo(() => referenceFrame ? fitInSurfaceFrame(contacts?.debug ?? null, referenceFrame) : null, [contacts, referenceFrame]);
@@ -479,6 +483,7 @@ export function HandScene3D({
         latestContacts.current?.debug ?? null,
         latestShowSurface.current,
         latestSurfaceFrame.current,
+        latestContacts.current?.section ?? null,
       );
     }
     renderRef.current();
@@ -507,6 +512,7 @@ export function HandScene3D({
         latestContacts.current?.debug ?? null,
         latestShowSurface.current,
         latestSurfaceFrame.current,
+        latestContacts.current?.section ?? null,
       );
     }
     renderRef.current();
@@ -516,7 +522,7 @@ export function HandScene3D({
     latestDebug.current = debug;
     latestContacts.current = contacts;
     latestForceScale.current = forceScale;
-    latestShowSurface.current = showSurface && referenceFrame !== null;
+    latestShowSurface.current = showSurface && (debug?.pose_type === 6 || referenceFrame !== null);
     latestSurfaceFrame.current = referenceFrame;
     const overlay = overlayRef.current;
     if (!overlay) return;
@@ -529,6 +535,7 @@ export function HandScene3D({
       latestContacts.current?.debug ?? null,
       latestShowSurface.current,
       latestSurfaceFrame.current,
+      latestContacts.current?.section ?? null,
     );
     renderRef.current();
   }, [debug, forceScale, contacts, showSurface, referenceFrame]);
@@ -610,6 +617,7 @@ export function HandScene3D({
       latestContacts.current?.debug ?? null,
       latestShowSurface.current,
       latestSurfaceFrame.current,
+      latestContacts.current?.section ?? null,
     );
 
     const render = () => renderer.render(scene, camera);
@@ -809,6 +817,7 @@ export function HandScene3D({
           latestContacts.current?.debug ?? null,
           latestShowSurface.current,
           latestSurfaceFrame.current,
+          latestContacts.current?.section ?? null,
         );
         render();
       },
@@ -857,21 +866,12 @@ export function HandScene3D({
     && (
       continuousRotationActive
       || (
-        debug?.pose_type === 5
-        && debug?.controller_state === "GROPED_GRASP"
-        && debug?.grasp_type === 5
+        (debug?.pose_type === 5 || debug?.pose_type === 6)
+        && (debug?.controller_state === "PRE_GRASP_POSE"
+          || (debug?.controller_state === "GROPED_GRASP" && debug?.grasp_type === 5))
       )
     )
   );
-  const directionToggleAvailable = (
-    fullscreenCommandsReady
-    && debug?.pose_type === 5
-    && (
-      continuousRotationActive
-      || debug?.controller_state === "GROPED_GRASP"
-    )
-  );
-
   const toggleFullscreen = () => {
     if (document.fullscreenElement === panelRef.current) {
       void document.exitFullscreen();
@@ -983,22 +983,18 @@ export function HandScene3D({
 
         {presentationMode && (
           <>
-            <button
-              className="fullscreen-direction-button"
-              type="button"
-              disabled={!directionToggleAvailable}
-              onClick={onBlindDirectionToggle}
-            >
-              ↔ SWITCH DIRECTION
-            </button>
+            <button type="button" className="fullscreen-direction-button"
+              disabled={!fullscreenCommandsReady || !continuousRotationActive}
+              onClick={onBlindDirectionToggle}>↔ SWITCH DIRECTION</button>
+
             <div className="fullscreen-command-bar">
               <button
                 type="button"
                 className={lastFullscreenCommand === "pre-grasp" ? "active" : ""}
                 disabled={!fullscreenCommandsReady}
-                title="Pre-rotation"
+                title={debug?.pose_type === 6 ? "Pre-rotation 2" : "Pre-rotation"}
                 onClick={() => {
-                  if (onPose(5)) setLastFullscreenCommand("pre-grasp");
+                  if (onPose(debug?.pose_type === 6 ? 6 : 5)) setLastFullscreenCommand("pre-grasp");
                 }}
               >
                 PRE-GRASP
@@ -1051,17 +1047,22 @@ export function HandScene3D({
           )}
         </div>
 
-        <SurfacePreview model={uvnFit?.model ?? null} frame={referenceFrame}
-          reason={uvnFit?.reason ?? "Waiting for a valid 5F PCA plane"} />
-        <TriangleHeightPanel key={handSide} debug={debug} live={live}
-          canCapture={live && controlsReady && !debug?.teaching_mode} />
+        {debug?.pose_type === 6 && <ContactSectionsPreview
+          section={contacts?.section ?? null} contacts={contacts?.debug.fingertip_positions ?? null}
+          handToWorldRotation={handToWorldRotation} />}
+        {debug?.pose_type !== 6 && <>
+          <SurfacePreview model={uvnFit?.model ?? null} frame={referenceFrame}
+            reason={uvnFit?.reason ?? "Waiting for a valid 5F PCA plane"} />
+          <TriangleHeightPanel key={handSide} debug={debug} live={live}
+            canCapture={live && controlsReady && !debug?.teaching_mode} />
+        </>}
         <div className="scene-help">Drag: rotate · Wheel: zoom · Right drag: pan</div>
       </div>
 
       <div className="scene-legend hand-scene-legend">
-        <span><i style={{ width: 13, height: 9, background: "#38bdf8", opacity: .7, border: "1px solid #0284c7" }} />
+        {debug?.pose_type !== 6 && <span><i style={{ width: 13, height: 9, background: "#38bdf8", opacity: .7, border: "1px solid #0284c7" }} />
           Local surface fit · live 5F · observed height range
-        </span>
+        </span>}
         <span><i className="legend-model" />URDF hand · JointState</span>
         <span><i className="legend-dot cg" />Geometric centroid</span>
         <span><i className="legend-diamond" />Virtual centroid</span>

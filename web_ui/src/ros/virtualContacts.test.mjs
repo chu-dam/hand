@@ -34,3 +34,17 @@ assert.equal(virtualContactsFromDebug({ ...debug, finger_ids: [1, 1, 3, 4, 5] },
 assert.equal(virtualContactsFromDebug({ ...debug, fingertip_positions: [] }, state, "right"), null);
 assert.equal(virtualContactsFromDebug(debug, { name: ["joint_1_1"], position: [0] }, "right"), null);
 console.log("Virtual contact checks passed: thumb extension, 9 mm radial offsets, PCA center preservation and ID mapping");
+
+const preRotation = virtualContactsFromDebug({ ...debug, pose_type: 5 }, state, "right");
+const preRotation2 = virtualContactsFromDebug({ ...debug, pose_type: 6 }, state, "right");
+assert.deepEqual(preRotation.section, pcaSectionFromDebug(debug));
+assert.deepEqual(preRotation2.debug.fingertip_positions, preRotation.debug.fingertip_positions);
+const { fitPcaSection } = await import("./pcaGeometry.ts");
+const expectedContactFit = fitPcaSection(preRotation2.debug.fingertip_positions, 0);
+assert(expectedContactFit);
+assert.deepEqual(preRotation2.section, expectedContactFit);
+const doubleCorrected = fitPcaSection(preRotation2.debug.fingertip_positions);
+assert(doubleCorrected);
+assert(preRotation2.section.major-doubleCorrected.major > .006);
+assert.equal(JSON.stringify(debug), before);
+console.log("Pose-specific PCA checks passed: pose 5 unchanged; pose 6 refits identical virtual contacts without duplicate tip offset");

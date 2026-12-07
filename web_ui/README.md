@@ -17,12 +17,10 @@ DG5F-S controller ── ROS 2 topics ── rosbridge :9090 ── browser UI :
 - 마우스 회전·확대/축소·이동 및 force vector 크기 조절
 - 파지 후 활성화되는 Translation UI (`±X/±Y/±Z`, 상대 이동량 mm)
 - Teaching, Pose, Grasp Type, 상대 회전 목표, Alpha1, hand rotation matrix 명령
-- 오른손 전용 `Pre-rotation` pose (`pose_type=5`)
-- 전용 자세와 `Kp=1.0`, `Kd=5.0`을 쓰는 오른손
-  `Pre-rotation (Blind Grasping)` pose (`pose_type=6`)
-- Pre-rotation에서만 시작 가능한 `Continuous rotation` Start/Stop 버튼
-- `Pre-rotation (Blind Grasping)`에서 중지 → 검지·약지 → 엄지 → 새끼 순서로
-  release/regrasp하는 `Blind regrasp sequence` 버튼
+- 오른손 `Pre-rotation` (`pose_type=5`) / `Pre-rotation 2` (`pose_type=6`)
+- 두 자세는 초기 목표만 다르고, pose PD 게인과 Continuous rotation 동작을 공유
+- 두 자세 및 해당 5F 파지에서 사용 가능한 `Continuous rotation` Start/Stop 버튼
+- 기존 별도 `Blind regrasp sequence` 버튼은 제거하고 방향 전환 버튼은 유지
 - 연결이 끊기거나 telemetry가 1초 이상 오래되면 모든 제어 명령 자동 잠금
 - 회전행렬의 직교성 및 `det(R)≈1` 검증
 
@@ -382,3 +380,60 @@ wait stage are removed. The preview is a live visualization and does not drive
 feedback. The two additional area-experiment ROS message fields were removed;
 restart controller and rosbridge together after rebuilding interfaces/controller,
 and refresh the UI so both use the restored message schema.
+
+`Pre-rotation 2` (pose type 6) shares pose PD gains/limits with `Pre-rotation`
+(type 5), including the pinky J1 override. Its middle targets are
+[0.0578, 0.0042, 1.5924, 0.1569] rad and pinky targets are
+[0.5424, 1.3137, 0.8250, 1.0837] rad; other fingers retain type-5 targets.
+Both initial poses now share the original Continuous rotation release/move
+sequence and pre-rotation PD gains. The separate blind-regrasp UI entry is removed;
+the direction-toggle button is retained for the shared sequence.
+
+Continuous rotation uses the same middle → ring/index → thumb → pinky group
+schedule for both pose types, with shared release angles, move targets, timings
+and pose PD gains. Starting from an active 5F grasp preserves grasp-force control and uses the
+original settled-5F manipulation path for both pose types. Starting directly
+from either pre-grasp pose uses the existing pose-control sequence. Initial/reset targets come from the selected pose (5 or 6).
+There is one UI entry; the start behavior depends on grasp/pre-grasp state,
+not which of the two initial poses was selected.
+
+The shared Continuous rotation direction button queues one reversal at the
+next completed group boundary (including the pinky release-only boundary).
+The current group finishes before order reverses, for both pose types.
+
+#### Pre-rotation 2: direct local surface fit
+
+Pose 6 now directly fits the five current virtual contact points to a local
+surface with height fixed along hand local X:
+
+`(y-cy)^2 + (z-cz)^2 = r0^2 + k*(x-x0)`
+
+The existing scaled-QR fitter jointly estimates the transverse centerline,
+reference radius and squared-radius slope. The preview uses only the observed
+minimum/maximum X interval and actual dimensions (1×). It displays the five
+colored virtual contact points, fitted translucent surface and contour lines,
+plus the PCA ellipse as a dark-red dashed reference. The PCA reference is not
+a surface constraint or an extra observed section. An orange arrow marks +X.
+The preview and hand viewer use the actual hand-to-world orientation.
+
+The right-side panel reports radius slope, fit RMS in mm and observed X span.
+It retains the contact points even when there is insufficient data to fit a
+surface, and explains missing/invalid fits. The minimum observed X span is
+2 mm. A rendered model is still a heuristic, not proof of circular sections.
+This is a local first-order taper model: a sphere near its widest section is
+expected to look approximately cylindrical over the observed interval, not to
+reconstruct both sides of the full sphere.
+
+The previous per-finger section construction, inverse display, normalization,
+forced section ordering and shape/height exaggeration are no longer used by
+pose 6's active view. Historical section geometry helpers/tests remain for
+comparison but do not drive this view. Pose 5 retains its prior PCA-plane
+preview. No controller feedback, grasp, regrasp or rotation behavior is changed
+by this frontend experiment.
+
+Virtual contacts retain the same construction: an initial FK-based PCA/contact
+fit supplies the seed center; the thumb origin is extended 5 mm; every tip is
+moved 9 mm toward the seed center. Pose 6's separate reference PCA ellipse is
+refitted on those contact points with zero additional tip radius. Those points
+are supplied directly to the new local-X surface fitter. No estimated 3D
+object-center position or CAD model is assumed.

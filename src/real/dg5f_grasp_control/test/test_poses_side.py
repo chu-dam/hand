@@ -13,6 +13,7 @@ from dg5f_grasp_control.poses import (
     RIGHT_HAND_BLIND_GRASP_PRE_ROTATION_POSE,
     RIGHT_HAND_CONTINUOUS_ROTATION_POSE,
     RIGHT_HAND_PRE_ROTATION_POSE,
+    RIGHT_HAND_PRE_ROTATION_2_POSE,
     RIGHT_POSE_TYPE_TARGETS,
     get_pose_type_targets,
 )
@@ -50,7 +51,7 @@ class PoseSideTest(unittest.TestCase):
         )
         self.assertIs(
             RIGHT_POSE_TYPE_TARGETS[6],
-            RIGHT_HAND_BLIND_GRASP_PRE_ROTATION_POSE,
+            RIGHT_HAND_PRE_ROTATION_2_POSE,
         )
         self.assertEqual(RIGHT_HAND_PRE_ROTATION_POSE.shape, (20,))
         self.assertTrue(np.all(np.isfinite(RIGHT_HAND_PRE_ROTATION_POSE)))
@@ -120,26 +121,35 @@ class PoseSideTest(unittest.TestCase):
         expected[FINGER_JOINT_INDEX[5][0]] = 0.04
         np.testing.assert_allclose(output.tau, expected, atol=1e-12)
 
-    def test_blind_grasp_pre_rotation_uses_its_own_pose_pd_gains(self):
-        controller = GraspController(
-            RuntimeConfig(
-                hand_side="right",
-                blind_grasp_pre_rotation_pose_kp=3.0,
-                blind_grasp_pre_rotation_pose_kd=5.0,
-                pre_rotation_pose_pd_limit=10.0,
-            ),
-            log=None,
+    def test_pre_rotation_2_preserves_shared_gains_with_separate_targets(self):
+        cfg = RuntimeConfig(
+            hand_side="right", pre_rotation_pose_kp=.6, pre_rotation_pose_kd=.085,
+            pre_rotation_pose_pd_limit=.5, pre_rotation_pinky_j1_kp=1.,
+            pre_rotation_pinky_j1_kd=.09, pre_rotation_pinky_j1_tau_limit=.6,
+            blind_grasp_pre_rotation_pose_kp=3., blind_grasp_pre_rotation_pose_kd=5.,
         )
-        controller.apply_pose_type(6, now=1.0)
-        target = RIGHT_HAND_BLIND_GRASP_PRE_ROTATION_POSE
+        first = GraspController(cfg, log=None)
+        second = GraspController(cfg, log=None)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        first.apply_pose_type(5, now=1.)
+        second.apply_pose_type(6, now=1.)
+        np.testing.assert_array_equal(second._current_pre_grasp_pose(), RIGHT_HAND_PRE_ROTATION_2_POSE)
+        np.testing.assert_array_equal(RIGHT_HAND_PRE_ROTATION_2_POSE[8:12], [.0578, .0042, 1.5924, .1569])
+        np.testing.assert_array_equal(RIGHT_HAND_PRE_ROTATION_2_POSE[16:20], [.5424, 1.3137, .8250, 1.0837])
+        np.testing.assert_array_equal(RIGHT_HAND_PRE_ROTATION_2_POSE[:8], RIGHT_HAND_PRE_ROTATION_POSE[:8])
+        np.testing.assert_array_equal(RIGHT_HAND_PRE_ROTATION_2_POSE[12:16], RIGHT_HAND_PRE_ROTATION_POSE[12:16])
+        self.assertFalse(np.shares_memory(RIGHT_HAND_PRE_ROTATION_2_POSE, RIGHT_HAND_PRE_ROTATION_POSE))
+        for error in (.1, 2.):
+            q = RIGHT_HAND_PRE_ROTATION_POSE-error
+            velocity = np.linspace(-.1, .1, 20)
+            expected = first.step(q, velocity, now=1.1)
+            actual = second.step(RIGHT_HAND_PRE_ROTATION_2_POSE-error, velocity, now=1.1)
+            np.testing.assert_allclose(actual.tau, expected.tau, rtol=0, atol=1e-12)
+        # Shared ordinary/pinky gains, damping and saturation all apply to pose 6.
+        np.testing.assert_allclose(actual.tau[:16], .5)
+        self.assertEqual(actual.tau[FINGER_JOINT_INDEX[5][0]], .6)
 
-        output = controller.step(
-            target - 0.1,
-            np.full(20, 0.01),
-            now=1.1,
-        )
-
-        np.testing.assert_allclose(output.tau, np.full(20, 0.25), atol=1e-12)
 
 if __name__ == "__main__":
     unittest.main()

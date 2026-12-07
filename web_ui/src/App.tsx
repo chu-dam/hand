@@ -216,7 +216,7 @@ export function App() {
           onRelativeTranslation={ros.setRelativeTranslationWorld}
           onRelativeRotation={ros.setRelativeRotationDegrees}
           onContinuousRotation={ros.setContinuousRotation}
-          onBlindDirectionToggle={ros.toggleBlindDirection}
+            onBlindDirectionToggle={ros.toggleBlindDirection}
           handToWorldRotation={ros.handToWorldRotation}
           onNotice={pushNotice}
         />

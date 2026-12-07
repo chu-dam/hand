@@ -1,4 +1,4 @@
-import { pcaSectionFromDebug } from "./pcaGeometry.ts";
+import { fitPcaSection, pcaSectionFromDebug, type PcaSection } from "./pcaGeometry.ts";
 import { decodeFingerIds, type GraspDebugMessage, type JointStateMessage, type HandSide, type Point3 } from "./types.ts";
 
 export const VIRTUAL_CONTACT_OFFSET_M = .009;
@@ -21,6 +21,7 @@ export interface VirtualContactGeometry {
   debug: GraspDebugMessage;
   center: Point3;
   origins: Point3[];
+  section: PcaSection | null;
 }
 
 export function virtualContactsFromDebug(debug: GraspDebugMessage | null, state: JointStateMessage | null, side: HandSide): VirtualContactGeometry | null {
@@ -41,6 +42,8 @@ export function virtualContactsFromDebug(debug: GraspDebugMessage | null, state:
     const scale = VIRTUAL_CONTACT_OFFSET_M/distance;
     contacts.push({ x: p.x+scale*dx, y: p.y+scale*dy, z: p.z+scale*dz });
   }
-  return { center: section.center, origins,
+  // Pose 6 fits surface points directly; the 9 mm offset was already applied above.
+  const displayedSection = debug.pose_type === 6 ? fitPcaSection(contacts, 0) : section;
+  return { center: section.center, origins, section: displayedSection,
     debug: { ...debug, finger_ids: [1, 2, 3, 4, 5], fingertip_positions: contacts } };
 }

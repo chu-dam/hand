@@ -280,7 +280,7 @@ MuJoCo를 source tree에서 직접 실행하면 `src/real/dg5f_grasp_control`을
 기존 `/dg5f_grasp_control/finger_count_cmd` 대신 `/grasp_type`을 사용합니다.
 오른손에는 연속 회전 준비용 `pose_type=5` (`Pre-rotation`)와 전용 자세에
 `Kp=1.0`, `Kd=5.0`을 사용하는 `pose_type=6`
-(`Pre-rotation (Blind Grasping)`)가 있습니다. 왼손 pose type은 기존 `1~4`를
+(`Pre-rotation 2`)가 있습니다. 왼손 pose type은 기존 `1~4`를
 사용합니다. 오른손 Pre-rotation 상태에서
 `continuous_rotation_cmd=true`를 보내면 `5F grasp → -10° rotation →
 index/middle/ring/pinky 순차 release/regrasp`를 반복하고, `false`로 중지합니다.
@@ -1021,3 +1021,23 @@ FK/Jacobian과 pose 및 측정 마찰 파라미터도 런타임 `hand_side`에 �
 | Relative rotation (type 1~5) | `relative_rotation_position_*`, `relative_rotation_force_limit`, `relative_rotation_radius_min`, `relative_rotation_reference_ramp_sec` |
 
 MuJoCo도 같은 YAML 파일을 읽으므로 parameter를 한 곳에서 관리할 수 있습니다.
+
+`Pre-rotation 2` (pose type 6) shares pose PD gains/limits with `Pre-rotation`
+(type 5), including the pinky J1 override. Its middle targets are
+[0.0578, 0.0042, 1.5924, 0.1569] rad and pinky targets are
+[0.5424, 1.3137, 0.8250, 1.0837] rad; other fingers retain type-5 targets.
+Both initial poses now share the original Continuous rotation release/move
+sequence and pre-rotation PD gains. The separate blind-regrasp UI entry is removed;
+the direction-toggle button is retained for the shared sequence.
+
+Continuous rotation uses the same middle → ring/index → thumb → pinky group
+schedule for both pose types, with shared release angles, move targets, timings
+and pose PD gains. Starting from an active 5F grasp preserves grasp-force control and uses the
+original settled-5F manipulation path for both pose types. Starting directly
+from either pre-grasp pose uses the existing pose-control sequence. Initial/reset targets come from the selected pose (5 or 6).
+There is one UI entry; the start behavior depends on grasp/pre-grasp state,
+not which of the two initial poses was selected.
+
+The shared Continuous rotation direction button queues one reversal at the
+next completed group boundary (including the pinky release-only boundary).
+The current group finishes before order reverses, for both pose types.

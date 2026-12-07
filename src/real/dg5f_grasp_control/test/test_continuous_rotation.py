@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -50,26 +51,61 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
                 if controller.continuous_rotation_phase != phase:
                     break
 
-    def test_full_forward_and_reverse_cycles_need_only_joint_state(self):
-        for direction in (1, -1):
+    def test_both_pre_rotation_poses_run_the_same_continuous_phases(self):
+        observed = []
+        for pose in (5, 6):
             controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-            controller.apply_pose_type(6, 1.)
-            controller.sync_joint_state(RIGHT_HAND_BLIND_GRASP_INITIAL_POSE)
+            self.addCleanup(controller.close)
+            controller.apply_pose_type(pose, 1.)
+            controller.sync_joint_state(controller.pose_type_targets[pose])
             self.assertTrue(controller.start_continuous_rotation(2.))
-            if direction < 0:
-                controller.request_blind_direction_change()
-            phases = set()
+            phases = []
             for now in np.arange(2.01, 7., .05):
                 controller._process_continuous_rotation(float(now))
-                phases.add(controller.continuous_rotation_phase)
-            for name in ("middle", "index_ring", "thumb", "pinky"):
-                self.assertIn("blind_" + name + "_release", phases)
-                regrasp = "blind_reverse_pinky_regrasp" if name == "pinky" and direction < 0 else "blind_" + name + "_regrasp"
-                self.assertIn(regrasp, phases)
-            self.assertIn("blind_pose_rotation", phases)
-            self.assertIn("blind_pose_alignment", phases)
+                phases.append(controller.continuous_rotation_phase)
+            self.assertTrue(all(phase.startswith("continuous_") for phase in phases))
+            for name in ("middle", "ring_index", "thumb", "pinky"):
+                self.assertIn("continuous_release_"+name, phases)
             self.assertTrue(controller.continuous_rotation_active)
-            self.assertFalse(hasattr(controller, "sphere_estimator"))
+            observed.append(phases)
+        self.assertEqual(observed[0], observed[1])
+
+    def test_direction_toggle_reverses_shared_sequence_after_current_group(self):
+        for pose in (5, 6):
+            controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
+            self.addCleanup(controller.close)
+            controller.apply_pose_type(pose, 1.)
+            controller.start_continuous_rotation(2.)
+            controller.request_blind_direction_change()
+            controller.request_blind_direction_change()
+            # Finish releasing/moving the current middle group before reversing.
+            controller._process_continuous_rotation(2.+controller.cfg.continuous_rotation_release_sec+.001)
+            self.assertEqual(controller.continuous_rotation_phase, "continuous_move_middle")
+            self.assertEqual(controller.blind_rotation_direction, 1)
+            now = controller.continuous_rotation_phase_started_at+controller.cfg.continuous_rotation_move_sec+.001
+            controller._process_continuous_rotation(now)
+            self.assertEqual(controller.continuous_rotation_phase, "continuous_release_pinky")
+            self.assertEqual(controller.blind_rotation_direction, -1)
+            controller._process_continuous_rotation(now+controller.cfg.continuous_rotation_release_sec+.001)
+            self.assertEqual(controller.continuous_rotation_phase, "continuous_release_thumb")
+            controller.request_blind_direction_change()
+            now = controller.continuous_rotation_phase_started_at+controller.cfg.continuous_rotation_release_sec+.001
+            controller._process_continuous_rotation(now)
+            controller._process_continuous_rotation(now+controller.cfg.continuous_rotation_move_sec+.001)
+            self.assertEqual(controller.blind_rotation_direction, 1)
+            self.assertEqual(controller.continuous_rotation_phase, "continuous_release_pinky")
+
+    def test_grasped_start_never_forces_a_pre_grasp_pose(self):
+        for pose in (5, 6):
+            controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
+            self.addCleanup(controller.close)
+            controller.apply_pose_type(pose, 1.)
+            controller.apply_grasp_type(5, 1.5)
+            with patch.object(controller, "apply_pose_type") as pose_command:
+                self.assertTrue(controller.start_continuous_rotation(2.))
+                pose_command.assert_not_called()
+            self.assertEqual(controller.state, "GROPED_GRASP")
+            self.assertEqual(controller.pose_type, pose)
 
     def test_joint_angles_no_longer_trigger_ball_drop(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
@@ -179,43 +215,44 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         left = GraspController(RuntimeConfig(hand_side="left"), log=None)
         self.assertFalse(left.start_continuous_rotation(now=2.0))
 
-    def test_blind_rotation_starts_five_finger_grasp(self):
+    def test_pre_rotation_2_starts_shared_continuous_pose_control(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.apply_pose_type(6, now=1.0)
+        self.addCleanup(controller.close)
+        controller.apply_pose_type(6, 1.)
+        self.assertTrue(controller.start_continuous_rotation(2.))
+        self.assertEqual(controller.state, "PRE_GRASP_POSE")
+        self.assertEqual(controller.pose_type, 6)
+        self.assertEqual(controller.continuous_rotation_phase, "continuous_release_middle")
+        self.assertFalse(controller.blind_direction_change_pending)
 
-        self.assertTrue(controller.start_continuous_rotation(now=2.0))
+    def test_pre_rotation_2_active_grasp_uses_shared_continuous_path(self):
+        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
+        self.addCleanup(controller.close)
+        controller.apply_pose_type(6, 1.)
+        controller.apply_grasp_type(5, 1.5)
+        self.assertTrue(controller.start_continuous_rotation(2.))
         self.assertEqual(controller.state, "GROPED_GRASP")
-        self.assertEqual(controller.active_finger_count, 5)
+        self.assertEqual(controller.pose_type, 6)
+        self.assertEqual(controller.continuous_rotation_phase, "blind_grasp_settle")
         self.assertEqual(controller.use_fingers, [1, 2, 3, 4, 5])
-        self.assertEqual(
-            controller.continuous_rotation_phase,
-            "blind_grasp_settle",
-        )
-        output = controller.step(
-            controller.pose_type_targets[6],
-            np.zeros(20),
-            now=2.1,
-        )
+        output = controller.step(controller.pose_type_targets[controller.pose_type]-.02, np.zeros(20), 2.01)
         self.assertTrue(np.all(np.isnan(output.inactive_pd_target)))
-        np.testing.assert_allclose(output.inactive_pd, 0.0)
+        np.testing.assert_array_equal(output.inactive_pd, np.zeros(20))
+        self.assertGreater(np.linalg.norm(output.grasp_tau), 0.)
 
-    def test_blind_rotation_also_starts_from_active_five_finger_grasp(self):
+    def test_pre_rotation_active_grasp_uses_shared_continuous_path(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.apply_pose_type(6, now=1.0)
-        controller.apply_grasp_type(5, now=1.5)
-
-        self.assertTrue(controller.start_continuous_rotation(now=2.0))
-        self.assertEqual(controller.use_fingers, [1, 2, 3, 4, 5])
+        self.addCleanup(controller.close)
+        controller.apply_pose_type(5, 1.)
+        controller.apply_grasp_type(5, 1.5)
+        self.assertTrue(controller.start_continuous_rotation(2.))
+        self.assertEqual(controller.state, "GROPED_GRASP")
         self.assertEqual(controller.continuous_rotation_phase, "blind_grasp_settle")
-
-    def test_pre_rotation_active_five_finger_grasp_uses_experimental_sequence(self):
-        controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
-        controller.apply_pose_type(5, now=1.0)
-        controller.apply_grasp_type(5, now=1.5)
-
-        self.assertTrue(controller.start_continuous_rotation(now=2.0))
         self.assertEqual(controller.use_fingers, [1, 2, 3, 4, 5])
-        self.assertEqual(controller.continuous_rotation_phase, "blind_grasp_settle")
+        output = controller.step(controller.pose_type_targets[controller.pose_type]-.02, np.zeros(20), 2.01)
+        self.assertTrue(np.all(np.isnan(output.inactive_pd_target)))
+        np.testing.assert_array_equal(output.inactive_pd, np.zeros(20))
+        self.assertGreater(np.linalg.norm(output.grasp_tau), 0.)
 
     def test_pre_rotation_direction_change_request_is_not_cancelled_by_double_click(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
@@ -234,7 +271,9 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         controller.apply_pose_type(6, now=1.0)
         initial = RIGHT_HAND_BLIND_GRASP_INITIAL_POSE.copy()
         controller.sync_joint_state(initial)
-        controller.start_continuous_rotation(now=2.0)
+        controller.apply_grasp_type(5, 2., internal=True)
+        controller.continuous_rotation_active = True
+        controller._set_continuous_rotation_phase("blind_grasp_settle", 2.)
 
         controller._process_continuous_rotation(2.501)
         self.assertEqual(controller.continuous_rotation_phase, "blind_middle_release")
@@ -340,7 +379,9 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
     def test_direction_change_during_pose_rotation_reverses_in_place(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
         controller.apply_pose_type(6, now=1.0)
-        controller.start_continuous_rotation(now=2.0)
+        controller.apply_grasp_type(5, 2., internal=True)
+        controller.continuous_rotation_active = True
+        controller.continuous_rotation_pose_target = controller.hand_q.copy()
         self.seed_pinky_center(controller)
         controller._start_blind_pinky_release(now=2.1)
         controller._start_blind_pose_rotation(2.2)
@@ -534,7 +575,9 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
             ],
         )
         controller.apply_pose_type(6, now=1.0)
-        controller.start_continuous_rotation(now=2.0)
+        controller.apply_grasp_type(5, 2., internal=True)
+        controller.continuous_rotation_active = True
+        controller.continuous_rotation_pose_target = controller.hand_q.copy()
         controller.blind_rotation_direction = -1
         self.seed_pinky_center(controller)
         controller._start_blind_pinky_release(now=3.0)
@@ -662,23 +705,18 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
             * controller.continuous_rotation_pose_target[middle],
         )
 
-    def test_rotation_captures_first_settled_five_finger_pose_without_shape_model(self):
+    def test_pre_rotation_2_initial_targets_do_not_alias_pre_rotation(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)
+        self.addCleanup(controller.close)
         controller.apply_pose_type(6, 1.)
         controller.start_continuous_rotation(2.)
-        captured = RIGHT_HAND_BLIND_GRASP_INITIAL_POSE + np.linspace(-.02, .02, 20)
-        controller.sync_joint_state(captured)
-        controller._process_continuous_rotation(2.501)
-        self.assertEqual(controller.continuous_rotation_phase, "blind_middle_release")
-        np.testing.assert_allclose(controller.blind_initial_grasp_q, captured)
-        controller.sync_joint_state(captured + .1)
-        controller.continuous_rotation_pose_target = np.zeros(20)
-        controller._start_blind_pose_rotation(3.)
-        np.testing.assert_allclose(controller.continuous_rotation_pose_target[BLIND_SEQUENCE_ROTATION_PD_INDICES], captured[BLIND_SEQUENCE_ROTATION_PD_INDICES])
-        controller._start_blind_pose_alignment(3.1)
-        np.testing.assert_allclose(controller.continuous_rotation_pose_target[:16], captured[:16])
-        controller.apply_grasp_type(5, 4.)
-        self.assertIsNone(controller.blind_initial_grasp_q)
+        target = controller.continuous_rotation_pose_target
+        np.testing.assert_array_equal(target[:8], controller.pose_type_targets[6][:8])
+        np.testing.assert_array_equal(target[12:], controller.pose_type_targets[6][12:])
+        controller.continuous_rotation_group_index = 3
+        controller._start_continuous_release(3.)
+        np.testing.assert_array_equal(controller.continuous_rotation_pose_target[:16], controller.pose_type_targets[6][:16])
+        self.assertFalse(np.shares_memory(controller.continuous_rotation_pose_target, controller.pose_type_targets[6]))
 
     def test_first_forward_thumb_regrasp_captures_reverse_base_pose(self):
         controller = GraspController(RuntimeConfig(hand_side="right"), log=None)

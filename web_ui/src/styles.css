@@ -492,14 +492,6 @@ input[type="range"] { accent-color: var(--teal); }
   gap: 15px;
 }
 
-.fullscreen-direction-button {
-  position: absolute;
-  left: 36px;
-  bottom: 36px;
-  z-index: 8;
-}
-
-.fullscreen-direction-button,
 .fullscreen-command-bar button {
   min-width: 168px;
   min-height: 69px;
@@ -513,7 +505,6 @@ input[type="range"] { accent-color: var(--teal); }
   box-shadow: 0 6px 18px rgba(28, 49, 58, 0.1);
 }
 
-.fullscreen-direction-button:hover:not(:disabled),
 .fullscreen-command-bar button:hover:not(:disabled),
 .fullscreen-command-bar button.active {
   border-color: var(--teal);
@@ -534,10 +525,7 @@ input[type="range"] { accent-color: var(--teal); }
     padding: 0 8px;
   }
 
-  .fullscreen-direction-button {
-    left: 18px;
-    bottom: 120px;
-  }
+
 }
 
 .scene-orientation-controls {
@@ -1407,10 +1395,6 @@ input[type="range"] { accent-color: var(--teal); }
 
 .segmented button.warning-active { border-color: var(--amber); background: var(--amber); color: #1f2a30; }
 .secondary-wide { width: 100%; margin-top: 6px; background: var(--surface-soft); }
-.blind-regrasp-row { display: flex; gap: 6px; margin-top: 6px; }
-.blind-regrasp-row .secondary-wide { flex: 1; margin-top: 0; }
-.blind-direction-button { width: 38px; min-height: 36px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface-soft); color: var(--ink); font-size: 16px; font-weight: 800; }
-.blind-direction-button:disabled { cursor: not-allowed; opacity: 0.55; }
 .inline-warning { margin-top: 8px; color: #936600; font-size: 10px; }
 
 .grasp-grid {
@@ -1595,3 +1579,12 @@ input[type="range"] { accent-color: var(--teal); }
 .surface-preview-controls { display: grid; grid-template-columns: 1fr; gap: 2px; flex-shrink: 0; padding-bottom: 6px; }
 .surface-preview-content { min-height: 0; overflow-y: auto; }
 .surface-comparison > strong { flex-shrink: 0; }
+
+.continuous-rotation-row { display: flex; gap: 6px; margin-top: 6px; }
+.continuous-rotation-row .secondary-wide { flex: 1; margin-top: 0; }
+.rotation-direction-button { width: 38px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface-soft); color: var(--ink); font-size: 16px; font-weight: 800; }
+.rotation-direction-button:disabled { opacity: .55; cursor: not-allowed; }
+.fullscreen-direction-button { position: absolute; left: 36px; bottom: 36px; z-index: 8; min-height: 69px; padding: 0 24px; border: 1px solid var(--line-strong); border-radius: 14px; background: rgba(255,255,255,.94); color: var(--ink); font-size: 18px; font-weight: 850; }
+@media (max-width: 600px) { .fullscreen-direction-button { left: 18px; bottom: 120px; } }
+
+.contact-sections-canvas { height: 220px; }
