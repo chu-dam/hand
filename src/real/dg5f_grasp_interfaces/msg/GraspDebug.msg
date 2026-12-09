@@ -9,6 +9,9 @@ geometry_msgs/Point[] fingertip_positions
 # Cached 5F virtual-contact slope used for the next blind regrasp X IK.
 bool surface_feedback_valid
 bool surface_feedback_final_valid
+# Final mean virtual-contact snapshot for the pose-6 pre-middle estimation gate.
+uint64 surface_feedback_snapshot_id
+geometry_msgs/Point[] surface_feedback_contact_points
 float64 surface_feedback_slope
 float64 surface_feedback_offset_m
 float64[] surface_feedback_applied_m
@@ -30,6 +33,20 @@ float64 relative_rotation_current_rad
 float64 relative_rotation_error_rad
 float64 relative_rotation_angular_velocity
 float64 relative_rotation_command_moment
+# Pose-6 5F point registration diagnostics. RMS is centered 3-D mismatch in meters.
+bool rotation_pointcloud_valid
+bool rotation_pair_angle_valid
+float64 rotation_pair_angle_rad
+float64 rotation_fit_rms_m
+float64 rotation_fit_drive_scale
+# Pose-6 persistent hand-frame grasp-centroid position reference (not object COM).
+bool grasp_position_reference_valid
+bool grasp_position_hold_active
+geometry_msgs/Point grasp_position_reference
+geometry_msgs/Vector3 grasp_position_error
+geometry_msgs/Vector3 grasp_position_force
+float64 grasp_position_rotation_scale
+string grasp_position_status
 string relative_rotation_phase
 string relative_rotation_control_mode
 

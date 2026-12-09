@@ -7,7 +7,7 @@ from unittest.mock import patch
 import numpy as np
 
 from dg5f_grasp_control.config import RuntimeConfig
-from dg5f_grasp_control.ellipse_estimation import fit_ellipse_section, estimate_thumb_pair_rotation, grasp_rotation_frame, allocate_rotation_wrench
+from dg5f_grasp_control.ellipse_estimation import fit_ellipse_section, estimate_thumb_pair_rotation, grasp_rotation_frame, allocate_rotation_wrench, allocate_damped_rotation_wrench
 from dg5f_grasp_control.grasp_controller import GraspController
 from dg5f_grasp_control.grasp_policy import polygon_centroid_3d
 
@@ -40,6 +40,8 @@ class EllipseRotationTest(unittest.TestCase):
         return controller, points
 
     def feedback(self, controller, points, sample_time, process_time=None):
+        if controller.pose_type == 6 and len(controller.relative_rotation_start_fingertips) == 5:
+            return controller._calc_relative_rotation_forces(points, sample_time if process_time is None else process_time)
         future = Future()
         ids = sorted(controller.relative_rotation_start_fingertips)
         future.set_result(estimate_thumb_pair_rotation(
@@ -79,6 +81,362 @@ class EllipseRotationTest(unittest.TestCase):
             moment = sum(np.cross(points[i] - center, f) for i, f in forces.items())
             self.assertGreater(sign * np.dot(moment, axis), 0)
             np.testing.assert_allclose(moment, np.dot(moment, axis) * axis, atol=1e-12)
+
+    def test_pose2_uses_fixed_grasp_centroid_without_ellipse_fitting(self):
+        controller, points = self.controller(relative_rotation_reference_ramp_sec=0.)
+        controller.pose_type = 6
+        expected_center = controller.last_regular_policy_result.cg.copy()
+        ellipse_center = fit_ellipse_section(np.array(list(points.values()))).center
+        self.assertGreater(np.linalg.norm(expected_center-ellipse_center), .001)
+        with patch("dg5f_grasp_control.grasp_controller.fit_ellipse_section", side_effect=AssertionError("No ellipse in pose-6 rotation")):
+            self.assertTrue(controller.prepare_relative_rotation(.3, 0., ellipse=True))
+        np.testing.assert_allclose(controller.relative_rotation_pivot, expected_center)
+        axis = controller.relative_rotation_axis.copy()
+        skew = np.array([[0.,-axis[2],axis[1]],[axis[2],0.,-axis[0]],[-axis[1],axis[0],0.]])
+        angle = .05
+        rotation = np.eye(3)+np.sin(angle)*skew+(1-np.cos(angle))*(skew@skew)
+        shift = np.array([.001,-.002,.003])
+        current = {i: expected_center+rotation@(p-expected_center)+shift for i,p in points.items()}
+        forces = self.feedback(controller, current, .05)
+        self.assertAlmostEqual(controller.relative_rotation_current_rad, angle, places=8)
+        np.testing.assert_allclose(controller.relative_rotation_pivot, expected_center)
+        np.testing.assert_allclose(controller.rotation_center_error, shift, atol=1e-12)
+        np.testing.assert_allclose(sum(forces.values()), 0., atol=1e-12)
+        moment = sum(np.cross(current[i]-expected_center, force) for i, force in forces.items())
+        np.testing.assert_allclose(moment, np.dot(moment,axis)*axis, atol=1e-12)
+        self.assertGreater(np.dot(moment,axis), 0.)
+
+    def test_pose2_moment_uses_distance_to_axis_not_3d_radius(self):
+        controller, points = self.controller(relative_rotation_reference_ramp_sec=0., relative_rotation_force_limit=100.,
+                                             pose2_rotation_fit_good_rms_m=.1, pose2_rotation_fit_bad_rms_m=.2)
+        controller.pose_type = 6
+        self.assertTrue(controller.prepare_relative_rotation(.3, 0., ellipse=True))
+        controller._calc_relative_rotation_forces(points, .01)
+        moment = controller.relative_rotation_command_moment
+        shifted = {i: point+.02*(i-3)*controller.relative_rotation_axis for i,point in points.items()}
+        controller._calc_relative_rotation_forces(shifted, .02)
+        self.assertAlmostEqual(controller.relative_rotation_command_moment, moment, places=10)
+
+    def test_pose2_five_degree_command_generates_force_in_both_directions(self):
+        for degrees in [5, -5]:
+            controller, points = self.controller()
+            controller.pose_type = 6
+            self.assertTrue(controller.prepare_relative_rotation(np.deg2rad(degrees), 0., ellipse=True))
+            previous = 0.
+            for now in [.05, .1, .25, .5, .75]:
+                forces = self.feedback(controller, points, now)
+                self.assertEqual(controller.relative_rotation_phase, "rotating")
+                self.assertGreater(controller.relative_rotation_command_moment*degrees, 0.)
+                self.assertTrue(any(np.linalg.norm(f)>0 for f in forces.values()))
+                self.assertGreaterEqual(abs(controller.relative_rotation_command_moment)+1e-12, previous)
+                previous = abs(controller.relative_rotation_command_moment)
+            self.assertAlmostEqual(previous, 5*controller.cfg.ellipse_rotation_kp*np.deg2rad(15), places=10)
+
+    def test_pose2_startup_assist_fades_with_travel_and_does_not_rearm(self):
+        for sign in [-1, 1]:
+            controller, points = self.controller(relative_rotation_reference_ramp_sec=0., ellipse_rotation_kd=0.,
+                                                 ellipse_rotation_center_kp=0., ellipse_rotation_center_kd=0.)
+            controller.pose_type = 6
+            controller.prepare_relative_rotation(sign*np.deg2rad(5), 0., ellipse=True)
+            for now, travel, expected_error_deg in [(.05,0.,15.),(.1,.5,9.5),(.15,1.,4.),(.2,.25,4.75)]:
+                current = contacts(angle=-sign*np.deg2rad(travel))
+                self.feedback(controller, current, now)
+                self.assertAlmostEqual(controller.relative_rotation_command_moment,
+                                       sign*5*.4*np.deg2rad(expected_error_deg), places=9)
+            self.assertAlmostEqual(controller.rotation_startup_travel_rad, np.deg2rad(1), places=10)
+            self.feedback(controller, contacts(angle=-sign*np.deg2rad(4.5)), .25)
+            self.assertEqual(controller.relative_rotation_phase, "rotation_braking")
+            self.feedback(controller, contacts(angle=-sign*np.deg2rad(4.5)), .401)
+            self.assertEqual(controller.relative_rotation_phase, "rotation_reached")
+            self.assertEqual(controller.relative_rotation_command_moment, 0.)
+            controller.prepare_relative_rotation(sign*np.deg2rad(5), .5, ellipse=True)
+            self.assertEqual(controller.rotation_startup_travel_rad, 0.)
+            self.feedback(controller, points, .55)
+            self.assertAlmostEqual(abs(controller.relative_rotation_command_moment), 5*.4*np.deg2rad(15), places=9)
+
+    def test_pose2_startup_scope_disable_and_invalid_settings(self):
+        for degrees, reference, expected_deg in [(3,15,3),(5,0,5),(15,15,15),(20,15,20)]:
+            controller, points = self.controller(relative_rotation_reference_ramp_sec=0.,
+                                                 pose2_rotation_startup_reference_deg=reference)
+            controller.pose_type = 6
+            controller.prepare_relative_rotation(np.deg2rad(degrees), 0., ellipse=True)
+            self.feedback(controller, points, .05)
+            self.assertAlmostEqual(controller.relative_rotation_command_moment, 5*.4*np.deg2rad(expected_deg), places=9)
+        for config in [dict(pose2_rotation_startup_reference_deg=np.nan),dict(pose2_rotation_startup_fade_deg=0.),
+                       dict(pose2_rotation_startup_min_deg=-1.)]:
+            controller, points = self.controller(**config)
+            controller.pose_type = 6
+            controller.prepare_relative_rotation(np.deg2rad(5), 0., ellipse=True)
+            forces = self.feedback(controller, points, .05)
+            self.assertEqual(controller.relative_rotation_phase, "rotation_error")
+            np.testing.assert_allclose(list(forces.values()), 0.)
+
+    def test_pose2_cloud_residual_reduces_manipulation_and_prevents_false_reached(self):
+        controller, points = self.controller(relative_rotation_reference_ramp_sec=0.)
+        controller.pose_type = 6
+        controller.prepare_relative_rotation(np.deg2rad(5), 0., ellipse=True)
+        for time, offset, expected_scale in [(.05,.005,1.),(.1,.00875,.5),(.15,.015,0.)]:
+            changed = contacts()
+            changed[4] = changed[4]+offset*controller.relative_rotation_axis
+            forces = self.feedback(controller, changed, time)
+            self.assertAlmostEqual(controller.rotation_fit_rms_m, offset*.4, places=9)
+            self.assertAlmostEqual(controller.rotation_fit_drive_scale, expected_scale, places=8)
+            if expected_scale == 0.:
+                self.assertEqual(controller.relative_rotation_phase, "rotation_braking")
+                np.testing.assert_allclose(list(forces.values()), 0., atol=1e-12)
+        changed = contacts(angle=-np.deg2rad(5))
+        changed[4] += .015*controller.relative_rotation_axis
+        self.feedback(controller, changed, .2)
+        self.assertAlmostEqual(controller.relative_rotation_current_rad, np.deg2rad(5), places=10)
+        self.assertEqual(controller.relative_rotation_phase, "rotation_braking", "A poor fit must brake without falsely declaring the target reached")
+
+    def test_pose2_angle_is_cloud_fit_and_pair_is_diagnostic(self):
+        controller, points = self.controller(relative_rotation_reference_ramp_sec=0.)
+        controller.pose_type = 6
+        controller.prepare_relative_rotation(.3, 0., ellipse=True)
+        changed = contacts(angle=-.05)
+        changed[3] = changed[3]+.01*controller.rotation_ellipse.u
+        self.feedback(controller, changed, .05)
+        self.assertTrue(controller.rotation_pointcloud_valid)
+        self.assertTrue(controller.rotation_pair_angle_valid)
+        self.assertGreater(abs(controller.relative_rotation_current_rad-controller.rotation_pair_angle_rad), .005)
+        self.assertGreater(controller.rotation_fit_rms_m, .001)
+        self.assertIsNone(controller.ellipse_fit_executor)
+        controller.cancel_relative_rotation()
+        self.assertFalse(controller.rotation_pointcloud_valid)
+        self.assertFalse(controller.rotation_pair_angle_valid)
+        self.assertEqual(controller.rotation_fit_rms_m, 0.)
+
+    def test_pose2_velocity_uses_jacobian_qdot_without_integrating_angle(self):
+        from dg5f_grasp_control.kinematics import set_hand_side, tip_position, tip_jacobian
+        from dg5f_grasp_control.poses import RIGHT_HAND_PRE_ROTATION_2_POSE
+        from dg5f_grasp_control.ellipse_estimation import planar_cloud_angular_velocity
+        set_hand_side("right")
+        self.addCleanup(lambda: set_hand_side("left"))
+        q = RIGHT_HAND_PRE_ROTATION_2_POSE.copy()
+        points = {i:tip_position(q,i) for i in range(1,6)}
+        controller, _ = self.controller(points=points, hand_side="right", relative_rotation_reference_ramp_sec=0.)
+        controller.pose_type = 6
+        controller.sync_joint_state(q)
+        controller.prepare_relative_rotation(.3, 0., ellipse=True)
+        controller._calc_relative_rotation_forces(points, .01, np.zeros(20))
+        qdot = np.linspace(-.1, .2, 20)
+        velocities = np.array([tip_jacobian(q,i)@qdot[4*(i-1):4*i] for i in range(1,6)])
+        expected = planar_cloud_angular_velocity(np.array(list(points.values())), velocities, controller.rotation_ellipse)
+        self.assertGreater(abs(expected), .001)
+        controller._calc_relative_rotation_forces(points, .02, qdot)
+        alpha = 1-np.exp(-.01/controller.cfg.pose2_rotation_velocity_filter_sec)
+        self.assertAlmostEqual(controller.relative_rotation_angular_velocity, alpha*expected, places=10)
+        self.assertAlmostEqual(controller.relative_rotation_current_rad, 0., places=10)
+        controller._calc_relative_rotation_forces(points, .03, np.zeros(20))
+        self.assertAlmostEqual(controller.relative_rotation_angular_velocity, (1-alpha)*alpha*expected, places=10)
+
+    def test_pose2_cloud_observation_after_stop_does_not_restart_force(self):
+        controller, points = self.controller(relative_rotation_reference_ramp_sec=0.)
+        controller.pose_type = 6
+        controller.prepare_relative_rotation(np.deg2rad(5), 0., ellipse=True)
+        self.feedback(controller, contacts(angle=-np.deg2rad(4.5)), .05)
+        self.assertEqual(controller.relative_rotation_phase, "rotation_braking")
+        self.feedback(controller, contacts(angle=-np.deg2rad(4.5)), .201)
+        self.assertEqual(controller.relative_rotation_phase, "rotation_reached")
+        forces = self.feedback(controller, contacts(angle=-np.deg2rad(7)), .25)
+        self.assertAlmostEqual(controller.relative_rotation_current_rad, np.deg2rad(7), places=10)
+        self.assertEqual(controller.relative_rotation_phase, "rotation_reached")
+        np.testing.assert_allclose(list(forces.values()), 0.)
+        self.assertEqual(controller.relative_rotation_command_moment, 0.)
+
+    def test_pose2_cloud_invalid_settings_or_velocity_remove_manipulation(self):
+        for config in [dict(pose2_rotation_velocity_filter_sec=0.),dict(pose2_rotation_fit_good_rms_m=-1.),
+                       dict(pose2_rotation_fit_bad_rms_m=.001),dict(pose2_rotation_fit_bad_rms_m=np.nan)]:
+            controller, points = self.controller(**config)
+            controller.pose_type = 6
+            controller.prepare_relative_rotation(.3, 0., ellipse=True)
+            forces = self.feedback(controller, points, .05)
+            self.assertEqual(controller.relative_rotation_phase, "rotation_error")
+            np.testing.assert_allclose(list(forces.values()), 0.)
+        controller, points = self.controller()
+        controller.pose_type = 6
+        controller.prepare_relative_rotation(.3, 0., ellipse=True)
+        forces = controller._calc_relative_rotation_forces(points, .05, np.full(20, np.nan))
+        self.assertEqual(controller.relative_rotation_phase, "rotation_error")
+        np.testing.assert_allclose(list(forces.values()), 0.)
+
+    def test_pose2_target_crossing_brakes_and_latches_in_both_directions(self):
+        for sign in [-1,1]:
+            controller, points = self.controller(relative_rotation_reference_ramp_sec=0.)
+            controller.pose_type = 6
+            controller.prepare_relative_rotation(sign*np.deg2rad(5), 0., ellipse=True)
+            self.feedback(controller, contacts(angle=-sign*np.deg2rad(2)), .05)
+            self.assertEqual(controller.relative_rotation_phase, "rotating")
+            forces = self.feedback(controller, contacts(angle=-sign*np.deg2rad(8)), .1)
+            self.assertEqual(controller.relative_rotation_phase, "rotation_braking")
+            self.assertFalse(controller.prepare_relative_rotation(.1, .11, ellipse=True))
+            self.assertAlmostEqual(controller.relative_rotation_command_moment, 0., places=10)
+            self.feedback(controller, contacts(angle=-sign*np.deg2rad(8)), .251)
+            self.assertEqual(controller.relative_rotation_phase, "rotation_stopped")
+            self.feedback(controller, points, .3)
+            self.assertEqual(controller.relative_rotation_phase, "rotation_stopped")
+            self.assertEqual(controller.relative_rotation_command_moment, 0.)
+
+    def test_pose2_bad_fit_keeps_passive_braking_then_expires(self):
+        controller, points = self.controller(relative_rotation_reference_ramp_sec=0.)
+        controller.pose_type = 6
+        controller.prepare_relative_rotation(.3, 0., ellipse=True)
+        axis = controller.relative_rotation_axis
+        points = {i:p.copy() for i,p in points.items()}
+        points[4] += .02*axis
+        mean = np.mean(list(points.values()),axis=0)
+        def jac(q, finger, eps=1e-6):
+            value=np.zeros((3,4));value[:,0]=np.cross(axis,points[finger]-mean)
+            return value
+        qdot=np.zeros(20);qdot[::4]=1.
+        with patch("dg5f_grasp_control.grasp_controller.tip_jacobian", side_effect=jac):
+            forces=controller._calc_relative_rotation_forces(points,.05,qdot)
+            self.assertEqual(controller.rotation_fit_drive_scale,0.)
+            self.assertEqual(controller.relative_rotation_phase,"rotation_braking")
+            self.assertLess(controller.relative_rotation_command_moment,0.)
+            power=sum(np.dot(forces[i],jac(None,i)@qdot[4*(i-1):4*i]) for i in points)
+            self.assertLess(power,0.)
+            # A recovered fit must not re-enable the P drive once braking has begun.
+            controller._calc_relative_rotation_forces(controller.relative_rotation_start_fingertips,.1,qdot)
+            self.assertEqual(controller.relative_rotation_phase,"rotation_braking")
+            self.assertLessEqual(controller.relative_rotation_command_moment,0.)
+            forces=controller._calc_relative_rotation_forces(points,.551,qdot)
+            self.assertEqual(controller.relative_rotation_phase,"rotation_brake_timeout")
+            np.testing.assert_allclose(list(forces.values()),0.)
+
+    def test_damping_allocator_rejects_positive_power(self):
+        points=np.array(list(contacts().values()))
+        center=points.mean(axis=0)
+        axis=fit_ellipse_section(points).normal
+        velocities=np.cross(axis,points-center)
+        for limit in [10., .01]:
+            braking,hold=allocate_damped_rotation_wrench(points,velocities,center,axis,0.,-.05,np.zeros(3),limit)
+            self.assertLess(np.sum(braking*velocities),0.)
+            np.testing.assert_allclose(braking.sum(axis=0),0.,atol=1e-12)
+            self.assertLessEqual(np.linalg.norm(braking+hold,axis=1).max(),limit+1e-12)
+            wrong,_=allocate_damped_rotation_wrench(points,velocities,center,axis,0.,.05,np.zeros(3),limit)
+            np.testing.assert_allclose(wrong,0.,atol=1e-12)
+        self.assertIsNone(allocate_damped_rotation_wrench(points,velocities*np.nan,center,axis,0.,-.05,np.zeros(3),1.))
+
+    def test_pose2_centroid_hold_persists_after_goal_and_observation_window(self):
+        controller, points=self.controller(relative_rotation_reference_ramp_sec=0.,ellipse_rotation_center_kd=0.)
+        controller.pose_type=6
+        controller.prepare_relative_rotation(.3,0.,ellipse=True)
+        reference=controller.grasp_position_reference.copy()
+        shift=np.array([.001,0.,0.])
+        self.feedback(controller,{i:p+shift for i,p in points.items()},.05)
+        last=sum(controller.rotation_center_hold_forces.values())
+        np.testing.assert_allclose(last,-180*shift,atol=1e-10)
+        axis=controller.relative_rotation_axis
+        skew=np.array([[0.,-axis[2],axis[1]],[axis[2],0.,-axis[0]],[-axis[1],axis[0],0.]])
+        r=np.eye(3)+np.sin(.3)*skew+(1-np.cos(.3))*(skew@skew)
+        goal={i:reference+r@(p-reference)+shift for i,p in points.items()}
+        for now in [.1,.175,.251,2.]:
+            self.feedback(controller,goal,now)
+            np.testing.assert_allclose(sum(controller.rotation_center_hold_forces.values()),last,atol=1e-10)
+            self.assertTrue(controller.grasp_position_hold_active)
+        self.assertEqual(controller.relative_rotation_phase,"rotation_reached")
+        self.assertEqual(controller.relative_rotation_command_moment,0.)
+
+    def test_pose2_timeout_brakes_and_invalid_brake_config_stops(self):
+        controller,points=self.controller(relative_rotation_reference_ramp_sec=0.)
+        controller.pose_type=6
+        controller.prepare_relative_rotation(.3,0.,ellipse=True)
+        self.feedback(controller,points,1.)
+        self.assertEqual(controller.relative_rotation_phase,"rotation_braking")
+        self.feedback(controller,points,1.151)
+        self.assertEqual(controller.relative_rotation_phase,"rotation_timeout")
+        for config in [dict(pose2_rotation_hold_fade_sec=0.),dict(pose2_rotation_stop_speed_deg_s=-1.),
+                       dict(pose2_rotation_brake_timeout_sec=.1),dict(pose2_rotation_angle_period_sec=np.nan)]:
+            controller,points=self.controller(**config)
+            controller.pose_type=6
+            controller.prepare_relative_rotation(.3,0.,ellipse=True)
+            forces=self.feedback(controller,points,.05)
+            self.assertEqual(controller.relative_rotation_phase,"rotation_error")
+            np.testing.assert_allclose(list(forces.values()),0.)
+
+    def test_pose2_anticipates_fast_approach_before_target_crossing(self):
+        controller, points=self.controller(relative_rotation_reference_ramp_sec=0.)
+        controller.pose_type=6
+        controller.prepare_relative_rotation(np.deg2rad(5),0.,ellipse=True)
+        current=contacts(angle=-np.deg2rad(2))
+        axis=controller.relative_rotation_axis
+        mean=np.mean(list(current.values()),axis=0)
+        def jac(q,finger,eps=1e-6):
+            value=np.zeros((3,4));value[:,0]=3.*np.cross(axis,current[finger]-mean)
+            return value
+        qdot=np.zeros(20);qdot[::4]=1.
+        with patch("dg5f_grasp_control.grasp_controller.tip_jacobian",side_effect=jac):
+            controller._calc_relative_rotation_forces(current,.05,qdot)
+        self.assertAlmostEqual(controller.relative_rotation_current_rad,np.deg2rad(2),places=10)
+        self.assertGreater(controller.relative_rotation_error_rad,np.deg2rad(1))
+        self.assertEqual(controller.relative_rotation_phase,"rotation_braking")
+        self.assertLess(controller.relative_rotation_command_moment,0.)
+
+    def test_pose2_startup_fades_on_speed_before_one_degree(self):
+        for sign in [-1,1]:
+            controller,points=self.controller(relative_rotation_reference_ramp_sec=0.,ellipse_rotation_kd=0.,
+                                               ellipse_rotation_center_kp=0.,ellipse_rotation_center_kd=0.)
+            controller.pose_type=6
+            controller.prepare_relative_rotation(sign*np.deg2rad(5),0.,ellipse=True)
+            axis=controller.relative_rotation_axis
+            mean=np.mean(list(points.values()),axis=0)
+            rate={"value":.1}
+            def jac(q,finger,eps=1e-6):
+                value=np.zeros((3,4));value[:,0]=rate["value"]*np.cross(axis,points[finger]-mean)
+                return value
+            qdot=np.zeros(20);qdot[::4]=sign
+            with patch("dg5f_grasp_control.grasp_controller.tip_jacobian",side_effect=jac):
+                for now in [.01,.015]:
+                    controller._calc_relative_rotation_forces(points,now,qdot)
+                    self.assertIsNone(controller.rotation_startup_fade_started_at)
+                controller._calc_relative_rotation_forces(points,.02,qdot)
+                self.assertAlmostEqual(controller.rotation_startup_fade_started_at,.02)
+                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*.4*np.deg2rad(15),places=9)
+                controller._calc_relative_rotation_forces(points,.035,qdot)
+                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*.4*np.deg2rad(10),places=9)
+                controller._calc_relative_rotation_forces(points,.05,qdot)
+                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*.4*np.deg2rad(5),places=9)
+                # No angle integration or 1-degree travel is needed to remove the boost.
+                self.assertAlmostEqual(controller.rotation_startup_travel_rad,0.,places=10)
+                rate["value"]=-.1
+                controller._calc_relative_rotation_forces(points,.06,qdot)
+                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*.4*np.deg2rad(5),places=9)
+                controller.prepare_relative_rotation(sign*np.deg2rad(5),.1,ellipse=True)
+                self.assertIsNone(controller.rotation_startup_fade_started_at)
+                self.assertIsNone(controller.rotation_startup_motion_since)
+                rate["value"]=0.
+                controller._calc_relative_rotation_forces(points,.11,qdot)
+                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*.4*np.deg2rad(15),places=9)
+
+    def test_pose2_startup_speed_rejects_noise_reverse_and_interrupted_motion(self):
+        controller,points=self.controller(relative_rotation_reference_ramp_sec=0.,ellipse_rotation_kd=0.)
+        controller.pose_type=6
+        controller.prepare_relative_rotation(np.deg2rad(5),0.,ellipse=True)
+        axis=controller.relative_rotation_axis
+        mean=np.mean(list(points.values()),axis=0)
+        rate={"value":0.}
+        def jac(q,finger,eps=1e-6):
+            value=np.zeros((3,4));value[:,0]=rate["value"]*np.cross(axis,points[finger]-mean)
+            return value
+        qdot=np.zeros(20);qdot[::4]=1.
+        with patch("dg5f_grasp_control.grasp_controller.tip_jacobian",side_effect=jac):
+            for now,speed in [(.01,.1),(.015,0.),(.02,.1),(.025,-.1),(.03,-.1),(.04,np.deg2rad(1))]:
+                rate["value"]=speed
+                controller._calc_relative_rotation_forces(points,now,qdot)
+                self.assertIsNone(controller.rotation_startup_fade_started_at)
+                self.assertAlmostEqual(controller.relative_rotation_command_moment,5*.4*np.deg2rad(15),places=9)
+
+    def test_pose2_startup_speed_invalid_settings_fail_closed(self):
+        for config in [dict(pose2_rotation_startup_speed_deg_s=0.),dict(pose2_rotation_startup_detect_sec=np.nan),
+                       dict(pose2_rotation_startup_fade_sec=-1.)]:
+            controller,points=self.controller(**config)
+            controller.pose_type=6
+            controller.prepare_relative_rotation(np.deg2rad(5),0.,ellipse=True)
+            forces=self.feedback(controller,points,.05)
+            self.assertEqual(controller.relative_rotation_phase,"rotation_error")
+            np.testing.assert_allclose(list(forces.values()),0.)
 
     def test_feedback_measures_thumb_middle_angle_despite_translation(self):
         controller, _ = self.controller(relative_rotation_reference_ramp_sec=0.)

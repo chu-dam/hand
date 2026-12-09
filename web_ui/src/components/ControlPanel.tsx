@@ -1,9 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { rotateVectorToWorld } from "../ros/frames";
 import { pcaSectionFromDebug } from "../ros/pcaGeometry";
 import { decodeFingerIds } from "../ros/types";
 import type { GraspDebugMessage, HandSide, Point3, RotationMatrix3 } from "../ros/types";
+
+export function nextRotationMomentPeak(previous: { side: HandSide; phase: string; peak: number }, side: HandSide, phase: string, moment: number) {
+  const reset = previous.side !== side || phase === "idle" || (phase === "rotating" && previous.phase !== "rotating");
+  const peak = Math.max(reset ? 0 : previous.peak, phase !== "idle" && Number.isFinite(moment) ? Math.abs(moment) : 0);
+  return previous.side === side && previous.phase === phase && previous.peak === peak ? previous : { side, phase, peak };
+}
 
 const GRASP_OPTIONS = [
   { value: 1, label: "Thumb + Index", short: "2F-I" },
@@ -170,14 +176,15 @@ export function ControlPanel({
     && !continuousRotationActive
   );
   const taskSpaceSectionActive = manipulationSectionActive;
-  const rotationEllipse = pcaSectionFromDebug(debug);
+  const rotationEllipse = debug?.pose_type === 6 ? null : pcaSectionFromDebug(debug);
   const rotationFingers = decodeFingerIds(debug?.active_finger_ids ?? []);
   const rotationPair = rotationFingers.includes(3) ? "thumb→middle" : "thumb→index";
+  const pointCloudRotation = debug?.pose_type === 6 && rotationFingers.length === 5;
   const rotationSectionActive = manipulationSectionActive
     && rotationFingers.length >= 2 && rotationFingers.length <= 5
     && new Set(rotationFingers).size === rotationFingers.length
     && rotationFingers.includes(1) && (rotationFingers.includes(3) || rotationFingers.includes(2))
-    && (rotationFingers.length !== 5 || rotationEllipse !== null);
+    && (debug?.pose_type === 6 || rotationFingers.length !== 5 || rotationEllipse !== null);
   const matrixAllowed = ready && !teaching && debug?.controller_state === "NORMAL_POSE";
   const parsedAlpha = Number(alphaInput);
   const parsedTranslationMm = Number(translationMmInput);
@@ -195,7 +202,7 @@ export function ControlPanel({
   );
   const rotationCommandEnabled = rotationSectionActive
     && rotationDegreesValid
-    && debug?.relative_rotation_phase !== "rotating"
+    && !["rotating", "rotation_braking"].includes(debug?.relative_rotation_phase ?? "idle")
     && parsedRotationDegrees !== 0;
   const continuousRotationAvailable = (
     handSide === "right"
@@ -234,6 +241,11 @@ export function ControlPanel({
     : "—";
   const translationPhase = debug?.relative_translation_phase ?? "idle";
   const rotationPhase = debug?.relative_rotation_phase ?? "idle";
+  const rotationMoment = Number(debug?.relative_rotation_command_moment ?? 0);
+  const [rotationPeak, setRotationPeak] = useState({ side: handSide, phase: "idle", peak: 0 });
+  useEffect(() => {
+    setRotationPeak(previous => nextRotationMomentPeak(previous, handSide, rotationPhase, rotationMoment));
+  }, [handSide, rotationPhase, rotationMoment]);
   const rotationTargetDegrees = Number(debug?.relative_rotation_target_rad ?? 0) * 180 / Math.PI;
   const rotationCurrentDegrees = Number(debug?.relative_rotation_current_rad ?? 0) * 180 / Math.PI;
   const rotationErrorDegrees = Number(debug?.relative_rotation_error_rad ?? 0) * 180 / Math.PI;
@@ -567,7 +579,7 @@ export function ControlPanel({
               </div>
             </div>
             <p className="rotation-sign-hint">
-              ±45° · UV normal facing hand +X · fixed pivot + FK grasp-position hold
+              ±45° · {debug?.pose_type === 6 ? "FK plane normal · fixed grasp centroid" : "UV normal facing hand +X · fixed pivot"} · FK grasp-position hold
             </p>
             <div className={`rotation-debug-grid ${rotationPhase !== "idle" ? "ready" : "idle"}`}>
               <div>
@@ -575,24 +587,52 @@ export function ControlPanel({
                 <strong>{rotationPhase !== "idle" ? `${rotationTargetDegrees.toFixed(2)}°` : "—"}</strong>
               </div>
               <div>
-                <span>손끝 추정각</span>
+                <span>{pointCloudRotation ? "5F FK estimate" : "손끝 추정각"}</span>
                 <strong>{rotationPhase !== "idle" ? `${rotationCurrentDegrees.toFixed(2)}°` : "—"}</strong>
               </div>
               <div>
-                <span>손끝 기준 남은 각도</span>
+                <span>{pointCloudRotation ? "FK angle remaining" : "손끝 기준 남은 각도"}</span>
                 <strong>{rotationPhase !== "idle" ? `${rotationErrorDegrees.toFixed(2)}°` : "—"}</strong>
               </div>
               <div>
                 <span>Moment</span>
                 <strong>{rotationPhase !== "idle"
-                  ? `${Number(debug?.relative_rotation_command_moment ?? 0).toFixed(4)} N·m`
+                  ? `${rotationMoment.toFixed(4)} N·m`
                   : "—"}</strong>
+                {rotationPhase !== "idle" && <small>Peak seen: {rotationPeak.peak.toFixed(4)} N·m</small>}
               </div>
             </div>
+            {pointCloudRotation && rotationPhase !== "idle" && debug?.rotation_pointcloud_valid && <div className="rotation-debug-grid">
+              <div><span>Pair angle ({rotationPair})</span><strong>{debug.rotation_pair_angle_valid
+                ? `${(Number(debug.rotation_pair_angle_rad)*180/Math.PI).toFixed(2)}°` : "—"}</strong></div>
+              <div><span>Fit RMS</span><strong>{(Number(debug.rotation_fit_rms_m)*1000).toFixed(2)} mm</strong></div>
+              <div><span>Drive scale</span><strong>{(Number(debug.rotation_fit_drive_scale)*100).toFixed(0)}%</strong></div>
+              <div><span>FK angular speed</span><strong>{(Number(debug.relative_rotation_angular_velocity)*180/Math.PI).toFixed(2)}°/s</strong></div>
+            </div>}
+            {debug?.pose_type === 6 && <div className="grasp-position-hold">
+              <strong>Grasp centroid hold · {debug.grasp_position_status ?? "WAIT_REFERENCE"}</strong>
+              {debug.grasp_position_reference_valid && debug.grasp_position_reference && <>
+                <small>Ref XYZ: {[debug.grasp_position_reference.x, debug.grasp_position_reference.y, debug.grasp_position_reference.z].map(v => (v*1000).toFixed(2)).join(" / ")} mm</small>
+                <div className="rotation-debug-grid">
+                  {(["x", "y", "z"] as const).map(axis => <div key={axis}><span>Δ{axis.toUpperCase()}</span>
+                    <strong>{((debug.grasp_position_error?.[axis] ?? 0)*1000).toFixed(2)} mm</strong></div>)}
+                  <div><span>Hold command</span><strong>{Math.hypot(debug.grasp_position_force?.x ?? 0, debug.grasp_position_force?.y ?? 0, debug.grasp_position_force?.z ?? 0).toFixed(3)} N</strong></div>
+                </div>
+                <small>Rotation budget: {((debug.grasp_position_rotation_scale ?? 1)*100).toFixed(0)}% · {debug.grasp_position_hold_active ? "Hold active" : "Hold paused"}</small>
+              </>}
+            </div>}
             <div className="rotation-action-row">
               <p className="rotation-stage-note">
                 {rotationPhase === "rotating"
-                  ? `ROTATING · ${rotationPair} UV angle · balanced moment + FK grasp-position hold.`
+                  ? `ROTATING · ${pointCloudRotation ? "5F planar FK fit" : `${rotationPair} UV angle`} · balanced moment + FK grasp-position hold.`
+                  : rotationPhase === "rotation_braking"
+                    ? "BRAKING · drive off · FK damping active · grasp maintained."
+                  : rotationPhase === "rotation_fit_stopped"
+                    ? "STOPPED · large fit residual · controlled braking complete."
+                  : rotationPhase === "rotation_brake_timeout"
+                    ? "STOPPED · brake time limit reached; motion may remain."
+                  : rotationPhase === "rotation_stopped"
+                    ? "STOPPED · target crossed/approached · controlled braking complete."
                   : rotationPhase === "rotation_reached"
                     ? "REACHED · 손끝 기준 허용오차 이내(기본 ±1°) · 회전력 제거"
                     : rotationPhase === "rotation_timeout"

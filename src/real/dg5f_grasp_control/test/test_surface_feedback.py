@@ -33,6 +33,91 @@ class SurfaceFeedbackTest(unittest.TestCase):
             self.assertEqual(slope_to_offset(invalid, self.cfg), 0.)
         self.assertEqual(slope_to_offset(.23, replace(self.cfg, surface_feedback_enabled=False)), 0.)
 
+    def test_pre_rotation_2_asymmetric_gains_are_separate(self):
+        for slope, expected in [(0., 0.), (.1, .001), (.2, .002), (-.1, -.002),
+                                (-.2, -.004), (.6, .004), (-.6, -.004)]:
+            self.assertAlmostEqual(slope_to_offset(slope, self.cfg, 6), expected)
+        self.assertAlmostEqual(slope_to_offset(.1, self.cfg, 5), .0015)
+        self.assertAlmostEqual(slope_to_offset(-.1, self.cfg, 5), -.0017)
+        # Pose 6 has its own zero reference, independent of legacy slope calibration.
+        self.assertAlmostEqual(slope_to_offset(.1, replace(self.cfg, surface_feedback_target_slope=.2), 6), .001)
+        for invalid in (None, np.nan, np.inf):
+            self.assertEqual(slope_to_offset(invalid, self.cfg, 6), 0.)
+        self.assertEqual(slope_to_offset(.1, replace(self.cfg, surface_feedback_enabled=False), 6), 0.)
+
+    def test_pre_rotation_2_capture_and_stable_commit_use_pose_specific_gains(self):
+        controller = self.controller()
+        controller.apply_pose_type(6, 1.)
+        controller.apply_grasp_type(5, 1.1)
+        controller.sync_joint_state(self.q)
+        with patch("dg5f_grasp_control.grasp_controller.radius_slope") as slope:
+            controller._capture_blind_pinky_center()
+            slope.assert_not_called()
+        self.assertEqual(controller.surface_feedback_offset_m, 0.)
+        self.assertFalse(controller.surface_feedback_final_valid)
+        with patch("dg5f_grasp_control.grasp_controller.radius_slope", return_value=-.1):
+            for i in range(5):
+                ready = controller._surface_slope_stable(2.+i*.05)
+        self.assertTrue(ready)
+        self.assertAlmostEqual(controller.surface_feedback_slope, -.1)
+        self.assertAlmostEqual(controller.surface_feedback_offset_m, -.002)
+        self.assertEqual(controller.surface_feedback_snapshot_id, 1)
+        self.assertEqual(controller.surface_feedback_contact_points.shape, (5, 3))
+        controller.blind_rotation_direction = -1
+        nominal = self.q[4:8].copy()
+        with patch("dg5f_grasp_control.grasp_controller.regrasp_x_ik", return_value=(nominal, -.002, "FULL")) as ik:
+            controller._blind_fk_release_target(2, nominal)
+        self.assertAlmostEqual(ik.call_args.args[3], -.002)
+
+    def test_pose2_pre_middle_gate_retains_final_snapshot(self):
+        controller = self.controller()
+        controller.apply_pose_type(6, 1.)
+        controller.apply_grasp_type(5, 1.1)
+        controller.sync_joint_state(self.q)
+        heights = np.array([-12, 7, -3, 13, -7])
+        angles = np.array([0, 1.1, 2.4, 3.8, 5.1])
+        radius = np.sqrt(1600+8*heights)
+        contacts = np.column_stack((100+heights, 18+radius*np.cos(angles), 90+radius*np.sin(angles)))/1000
+        self.assertFalse(controller.surface_feedback_final_valid)
+        controller.continuous_rotation_active = True
+        controller._start_blind_middle_release(2.)
+        self.assertEqual(controller.continuous_rotation_phase, "blind_surface_estimate")
+        self.assertEqual(controller.use_fingers, [1, 2, 3, 4, 5])
+        with patch.object(controller, "_blind_motion_ready", return_value=True), patch(
+                "dg5f_grasp_control.grasp_controller.virtual_contacts", return_value=contacts):
+            for i in range(4):
+                controller._process_continuous_rotation(2.+i*.05)
+                self.assertEqual(controller.continuous_rotation_phase, "blind_surface_estimate")
+                self.assertFalse(controller.surface_feedback_final_valid)
+            controller._process_continuous_rotation(2.2)
+        self.assertEqual(controller.continuous_rotation_phase, "blind_middle_release")
+        self.assertNotIn(3, controller.use_fingers)
+        np.testing.assert_allclose(controller.surface_feedback_contact_points, contacts)
+        self.assertAlmostEqual(controller.surface_feedback_slope, radius_slope(contacts))
+        self.assertAlmostEqual(controller.surface_feedback_offset_m, slope_to_offset(radius_slope(contacts), self.cfg, 6))
+        self.assertEqual(controller.surface_feedback_snapshot_id, 1)
+        saved_offset = controller.surface_feedback_offset_m
+        # Next cycle, including reverse order: keep the previous final until five new samples agree.
+        controller.blind_rotation_direction = -1
+        controller._start_blind_middle_release(3.)
+        with patch.object(controller, "_blind_motion_ready", return_value=True), patch(
+                "dg5f_grasp_control.grasp_controller.radius_slope", side_effect=[.1, -.1, .1, -.1, .1, None]):
+            for i in range(6):
+                controller._process_continuous_rotation(3.+i*.05)
+                self.assertEqual(controller.continuous_rotation_phase, "blind_surface_estimate")
+                self.assertEqual(controller.surface_feedback_snapshot_id, 1)
+                self.assertEqual(controller.surface_feedback_offset_m, saved_offset)
+                np.testing.assert_allclose(controller.surface_feedback_contact_points, contacts)
+        with patch.object(controller, "_blind_motion_ready", return_value=True), patch(
+                "dg5f_grasp_control.grasp_controller.virtual_contacts", return_value=contacts):
+            for i in range(5):
+                controller._process_continuous_rotation(3.4+i*.05)
+        self.assertEqual(controller.continuous_rotation_phase, "blind_middle_release")
+        self.assertEqual(controller.surface_feedback_snapshot_id, 2)
+        controller.cancel_continuous_rotation()
+        self.assertFalse(controller.surface_feedback_final_valid)
+        self.assertEqual(controller.surface_feedback_contact_points.shape, (0, 3))
+
     def test_surface_slope_sign_and_degenerate_layout(self):
         heights = np.array([-12, 7, -3, 13, -7])
         angles = np.array([0, 1.1, 2.4, 3.8, 5.1])
@@ -50,13 +135,9 @@ class SurfaceFeedbackTest(unittest.TestCase):
         center = np.array([.1, 0., .1])
         angles = np.arange(5)*2*np.pi/5
         points = center+np.column_stack((np.zeros(5), .05*np.cos(angles), .04*np.sin(angles)))
-        q = np.zeros(20)
-        for side, sign in (("right", 1), ("left", -1)):
-            origins = points.copy()
-            origins[0, 1] += .005*sign
-            result = virtual_contacts(points, q, center, side)
-            np.testing.assert_allclose(np.linalg.norm(result-origins, axis=1), .009)
-            np.testing.assert_allclose(np.linalg.norm(origins-center, axis=1)-np.linalg.norm(result-center, axis=1), .009)
+        result = virtual_contacts(points, center)
+        np.testing.assert_allclose(np.linalg.norm(result-points, axis=1), .009)
+        np.testing.assert_allclose(np.linalg.norm(points-center, axis=1)-np.linalg.norm(result-center, axis=1), .009)
 
     def test_small_positive_and_negative_ik_requests_reach_joint_targets(self):
         for finger in (1, 2, 4):
@@ -252,6 +333,33 @@ class SurfaceFeedbackTest(unittest.TestCase):
             controller.step(self.q, np.zeros(20), 1.3)
             self.assertAlmostEqual(controller.surface_feedback_slope, .23)
             self.assertEqual(slope.call_count, 5)
+
+    def test_pose2_initial_5f_commits_surface_and_feedback_before_rotation(self):
+        controller = self.controller()
+        controller.apply_pose_type(6, 1.)
+        controller.apply_grasp_type(5, 1.1)
+        with patch("dg5f_grasp_control.grasp_controller.radius_slope", return_value=.1) as slope:
+            controller.step(self.q, np.ones(20), 1.2)
+            slope.assert_not_called()
+            for i in range(4):
+                controller.step(self.q, np.zeros(20), 1.3+i*.05)
+                self.assertFalse(controller.surface_feedback_final_valid)
+            controller.step(self.q, np.zeros(20), 1.5)
+            self.assertTrue(controller.surface_feedback_final_valid)
+            self.assertEqual(controller.surface_feedback_snapshot_id, 1)
+            self.assertEqual(controller.surface_feedback_contact_points.shape, (5, 3))
+            self.assertAlmostEqual(controller.surface_feedback_offset_m, .001)
+            self.assertEqual(controller.continuous_rotation_phase, "idle")
+            self.assertFalse(controller.continuous_rotation_active)
+            saved = controller.surface_feedback_contact_points.copy()
+            calls = slope.call_count
+            slope.return_value = -.1
+            for i in range(6):
+                controller.step(self.q+.001, np.zeros(20), 1.6+i*.05)
+            self.assertEqual(slope.call_count, calls)
+            self.assertEqual(controller.surface_feedback_snapshot_id, 1)
+            self.assertAlmostEqual(controller.surface_feedback_offset_m, .001)
+            np.testing.assert_array_equal(controller.surface_feedback_contact_points, saved)
 
     def test_initial_estimate_waits_for_joint_motion_and_requires_5f(self):
         controller = self.controller()

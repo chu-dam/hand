@@ -18,6 +18,19 @@ class GraspDebugTest(unittest.TestCase):
     def test_surface_feedback_reports_cached_slope_and_applied_mm(self):
         controller = GraspController(RuntimeConfig(), log=None)
         self.addCleanup(controller.close)
+        controller.surface_feedback_snapshot_id = 7
+        controller.surface_feedback_contact_points = np.arange(15, dtype=float).reshape(5, 3)/1000
+        controller.grasp_position_reference = np.array([.1,.02,.09])
+        controller.grasp_position_hold_active = True
+        controller.grasp_position_error = np.array([.002,-.001,0.])
+        controller.grasp_position_force = np.array([-.16,.08,0.])
+        controller.grasp_position_rotation_scale = .4
+        controller.grasp_position_status = "ACTIVE"
+        controller.rotation_pointcloud_valid = True
+        controller.rotation_pair_angle_valid = True
+        controller.rotation_pair_angle_rad = .12
+        controller.rotation_fit_rms_m = .003
+        controller.rotation_fit_drive_scale = 2/3
         controller.surface_feedback_slope = .03
         controller.surface_feedback_final_valid = True
         controller.surface_feedback_offset_m = -.0017
@@ -27,6 +40,20 @@ class GraspDebugTest(unittest.TestCase):
         message = build_grasp_debug_message(controller=controller, q=np.zeros(20), output=None,
                                             controller_torques=np.zeros(20), commanded_efforts=np.zeros(20),
                                             stamp=Time(), frame_id="link_base")
+        self.assertTrue(message.grasp_position_reference_valid)
+        self.assertTrue(message.grasp_position_hold_active)
+        self.assertAlmostEqual(message.grasp_position_reference.x,.1)
+        self.assertAlmostEqual(message.grasp_position_error.y,-.001)
+        self.assertAlmostEqual(message.grasp_position_force.x,-.16)
+        self.assertAlmostEqual(message.grasp_position_rotation_scale,.4)
+        self.assertEqual(message.grasp_position_status,"ACTIVE")
+        self.assertTrue(message.rotation_pointcloud_valid)
+        self.assertTrue(message.rotation_pair_angle_valid)
+        self.assertAlmostEqual(message.rotation_pair_angle_rad, .12)
+        self.assertAlmostEqual(message.rotation_fit_rms_m, .003)
+        self.assertAlmostEqual(message.rotation_fit_drive_scale, 2/3)
+        self.assertEqual(message.surface_feedback_snapshot_id, 7)
+        np.testing.assert_allclose([[p.x, p.y, p.z] for p in message.surface_feedback_contact_points], controller.surface_feedback_contact_points)
         self.assertTrue(message.surface_feedback_valid)
         self.assertTrue(message.surface_feedback_final_valid)
         self.assertAlmostEqual(message.surface_feedback_slope, .03)

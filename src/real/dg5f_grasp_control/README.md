@@ -185,7 +185,7 @@ rotation of an asymmetric contact layout. Both observations use the same
 worker snapshot and timestamp, at the existing angle-sampling rate.
 The corrective net force is `-Kcenter * displacement - Dcenter * velocity`;
 velocity uses `relative_rotation_velocity_alpha` filtering. Defaults are
-`ellipse_rotation_center_kp=80 N/m`, `ellipse_rotation_center_kd=2 N s/m`, and
+`ellipse_rotation_center_kp=180 N/m`, `ellipse_rotation_center_kd=2 N s/m`, and
 `ellipse_rotation_center_force_limit=2 N` (net force). Its allocated contact
 forces have zero moment about the frozen pivot when geometry permits.
 Two contacts cannot independently control all torque axes; in that case the
@@ -434,3 +434,91 @@ The simulator reads `config/grasp_real_common.yaml` and subscribes to the same
 rotation-matrix topics as the real node. The relative command topic is
 `/dg5f_grasp_control/relative_rotation_deg_cmd`; it runs the same shared
 relative-rotation controller.
+
+
+## Thumb endpoint correction and Pre-rotation 2 rotation pivot
+
+The left/right control FK uses 36.8 mm for the thumb terminal segment,
+including the measured 5 mm tip extension. The right analytic Jacobian and
+left finite-difference Jacobian use this corrected endpoint. Remove separate
+thumb-extension additions in consumers: virtual surface contacts now apply
+only their existing 9 mm radial offset to incoming FK points. Other finger
+lengths and the URDF mesh/reference vendor formula files are unchanged.
+
+Manual Rotation in pose 6 uses the captured regular grasp `cg` as a fixed
+pivot and the FK best-fit plane normal as its axis. It skips ellipse fitting
+for the rotation frame, uses the perpendicular FK lever arm, and retains
+thumb-pair angle observation plus balanced rotation/position-hold force
+allocation. This does not change the continuous joint-PD rotation sequence.
+
+
+Pose 6 adds bounded startup P assistance only for 5..<15-degree manual rotation
+commands: at rest it uses at most the existing 15-degree P effort, ramped with
+the original reference. In 5F, forward FK motion (raw and filtered rate >=2 deg/s for 10 ms) starts
+a 30 ms smooth fade. The first-degree travel cap remains a fallback, and
+assistance does not re-arm after recoil. Original damping,
+force/torque limits, goal tolerance, position hold and timeout remain active.
+Set `pose2_rotation_startup_reference_deg=0` to disable this experiment.
+
+
+### Pose-6 5F planar point registration
+
+Manual 5F Rotation in pose 6 now fits a planar rotation of all FK endpoints
+against their initial positions, removing each set's mean translation. It
+keeps the persistent grasp-centroid reference and command-time axis fixed. The old pair angle is a
+diagnostic. The D angular rate comes from J*qdot least-squares point motion
+and a 20 ms low-pass filter, independently of the 10 ms position angle fit.
+Centered 3-D fit RMS scales P rotation effort linearly
+between 2 and 5 mm; at 5 mm it latches braking. D damping remains independent
+of RMS and ordinary grasp remains active. Thresholds/time constant
+are exposed as `pose2_rotation_fit_good_rms_m`, `pose2_rotation_fit_bad_rms_m`,
+and `pose2_rotation_velocity_filter_sec`. These are test settings, not a
+physical contact-confidence guarantee. Existing goal/timeout latches remain;
+post-stop observation cannot restart torque. New GraspDebug diagnostic fields
+require controller AND rosbridge restart after rebuilding the interfaces.
+
+
+Pose-6 5F controlled stop now latches `rotation_braking` on target approach,
+crossing, high RMS or timeout. Independent centroid hold remains active; FK
+D damping remains until a stable low speed (2 deg/s for 50 ms), bounded by a
+0.5 s brake window. The allocator rejects positive-power D forces and fades
+D in the final 20% of the brake window. Stop does not reverse/re-arm P drive.
+Fresh manual rotation requests are rejected until braking completes. These
+changes apply to manual 5F Rotation in pose 6; continuous joint-PD rotation
+and legacy pair-angle paths retain their previous stop behavior.
+
+
+The motion-triggered startup fade applies only to pose-6 5F manual rotation.
+Its threshold/detection/fade times use `pose2_rotation_startup_speed_deg_s`,
+`pose2_rotation_startup_detect_sec`, and `pose2_rotation_startup_fade_sec`.
+Stationary maximum assistance and all controlled-braking limits are retained.
+
+
+### Persistent FK grasp-centroid hold (pose-6 manual 5F)
+
+The initial polygon centroid of corrected FK endpoints becomes a persistent
+hand-frame position reference after 200 ms of low joint speed. Starting manual
+rotation earlier captures the current valid grasp centroid. This is a grasp
+geometry reference, not an estimate of the physical object center of mass.
+Position is updated every 10 ms independently of rotation-angle fit confidence.
+The net correction is `-180*position_error - 2*filtered_centroid_velocity` in N
+(meters/seconds), capped at 2 N. Velocity uses the existing 20 ms filter.
+
+Ordinary grasp is preserved first; centroid hold receives available added force
+and joint torque next, and rotation receives the remaining budget. Common
+scaling preserves each allocated wrench. If baseline grasp already exceeds its
+joint torque budget, additional hold and rotation are zero. Gravity/friction
+compensation and final actuator clipping remain outside this allocation budget.
+
+Position hold continues after ordinary angular completion, braking and the
+angle-observation window. The reference survives subsequent Rotate commands
+and partial-finger regrasp, where holding pauses. Continuous joint-PD rotation
+also pauses it. Selecting a pose, releasing/changing to a nonregular grasp,
+entering Teaching, or starting an intentional pose-6 translation clears the
+reference. Drift beyond 25 mm or invalid geometry/configuration latches an
+error and removes added manipulation; it does not silently move the reference.
+
+The Rotation panel reports reference XYZ, centroid displacement, allocated hold
+command, rotation budget and status. Rebuild interfaces/controller and restart
+both controller and rosbridge with the rebuilt workspace sourced, then refresh
+the UI. Real object translation is not directly observed by this FK-only loop.

@@ -27,6 +27,8 @@ class RuntimeConfig:
     surface_feedback_target_slope: float = 0.0
     surface_feedback_positive_mm: float = 15.0
     surface_feedback_negative_mm: float = 17.0
+    surface_feedback_pose2_positive_mm: float = 10.0
+    surface_feedback_pose2_negative_mm: float = 20.0
     surface_feedback_max_offset_m: float = 0.004
     surface_feedback_sample_sec: float = 0.05
 
@@ -148,11 +150,27 @@ class RuntimeConfig:
     # 2F..5F thumb-pair UV angle feedback; prefer middle, fall back to index.
     ellipse_rotation_kp: float = 0.4
     ellipse_rotation_kd: float = 0.05
+    # Pose 6: startup assistance fades on detected forward motion, with a travel cap.
+    pose2_rotation_startup_min_deg: float = 5.0
+    pose2_rotation_startup_reference_deg: float = 15.0  # 0 disables assistance
+    pose2_rotation_startup_fade_deg: float = 1.0  # fallback travel cap
+    pose2_rotation_startup_speed_deg_s: float = 2.0
+    pose2_rotation_startup_detect_sec: float = 0.01
+    pose2_rotation_startup_fade_sec: float = 0.03
     ellipse_rotation_tolerance_deg: float = 1.0
     ellipse_rotation_max_deg: float = 45.0
     ellipse_rotation_fit_period_sec: float = 0.05
+    pose2_rotation_velocity_filter_sec: float = 0.02
+    pose2_rotation_angle_period_sec: float = 0.01
+    pose2_rotation_hold_fade_sec: float = 0.15
+    pose2_position_reference_settle_sec: float = 0.2
+    pose2_rotation_stop_speed_deg_s: float = 2.0
+    pose2_rotation_stop_stable_sec: float = 0.05
+    pose2_rotation_brake_timeout_sec: float = 0.5
+    pose2_rotation_fit_good_rms_m: float = 0.002
+    pose2_rotation_fit_bad_rms_m: float = 0.005
     ellipse_rotation_observation_sec: float = 1.5
-    ellipse_rotation_center_kp: float = 80.0  # N/m, rotation-compensated FK reference
+    ellipse_rotation_center_kp: float = 180.0  # N/m, FK centroid position reference
     ellipse_rotation_center_kd: float = 2.0  # N s/m
     ellipse_rotation_center_force_limit: float = 2.0  # net N
 

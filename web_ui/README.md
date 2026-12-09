@@ -403,7 +403,7 @@ The current group finishes before order reverses, for both pose types.
 
 #### Pre-rotation 2: direct local surface fit
 
-Pose 6 now directly fits the five current virtual contact points to a local
+Pose 6 directly fits five saved virtual contact points to a local
 surface with height fixed along hand local X:
 
 `(y-cy)^2 + (z-cz)^2 = r0^2 + k*(x-x0)`
@@ -416,9 +416,9 @@ plus the PCA ellipse as a dark-red dashed reference. The PCA reference is not
 a surface constraint or an extra observed section. An orange arrow marks +X.
 The preview and hand viewer use the actual hand-to-world orientation.
 
-The right-side panel reports radius slope, fit RMS in mm and observed X span.
-It retains the contact points even when there is insufficient data to fit a
-surface, and explains missing/invalid fits. The minimum observed X span is
+The main readout shows in/out with signed correction in mm and radius slope
+in mm/mm above the surface. It retains the contact points even
+when there is insufficient data to fit a surface. The minimum observed X span is
 2 mm. A rendered model is still a heuristic, not proof of circular sections.
 This is a local first-order taper model: a sphere near its widest section is
 expected to look approximately cylindrical over the observed interval, not to
@@ -428,12 +428,220 @@ The previous per-finger section construction, inverse display, normalization,
 forced section ordering and shape/height exaggeration are no longer used by
 pose 6's active view. Historical section geometry helpers/tests remain for
 comparison but do not drive this view. Pose 5 retains its prior PCA-plane
-preview. No controller feedback, grasp, regrasp or rotation behavior is changed
-by this frontend experiment.
+preview. The pre-middle estimation gate described below controls when pose 6 updates
+this view and its feedback target.
 
 Virtual contacts retain the same construction: an initial FK-based PCA/contact
-fit supplies the seed center; the thumb origin is extended 5 mm; every tip is
+fit supplies the seed center; FK already includes the physical 5 mm thumb extension; every tip is
 moved 9 mm toward the seed center. Pose 6's separate reference PCA ellipse is
 refitted on those contact points with zero additional tip radius. Those points
 are supplied directly to the new local-X surface fitter. No estimated 3D
 object-center position or CAD model is assumed.
+
+#### Pre-rotation 2 slope feedback gain
+
+Pose 6 uses a zero slope target with separate regrasp-X gains:
+error = radius slope; positive error ×10 mm and negative error ×20 mm.
+Thus slope 0.1 requests +1 mm and slope -0.1 requests -2 mm; requests remain capped at ±4 mm. Pose 5 retains its
+existing target and +15/-17 mm coefficients. Accepted stable slope updates select the gain by pose type. Regrasp IK application
+sites, direction conventions, stability timing and unreachable-target handling
+are unchanged. The common YAML exposes `surface_feedback_pose2_positive_mm`
+and `surface_feedback_pose2_negative_mm`.
+
+#### Pre-rotation 2: final pre-middle snapshot
+
+Pose 6 first estimates and commits the surface when the initial idle 5F grasp
+stabilizes, before the user starts rotation. It then holds that result. During
+continuous manipulation started from an active 5F grasp, subsequent estimates
+occur in `blind_surface_estimate`, immediately before middle-finger release.
+The hand holds all five fingers while waiting. Intermediate regrasp stages do
+not update pose-6 surface feedback. The pre-grasp-only pose-control path and
+pose-5 behavior remain unchanged.
+
+Samples use the existing 50 ms interval; five consecutive slopes must each
+lie within ±0.006 of their mean. The five contact snapshots are then averaged
+and refitted once. This final fit supplies both the feedback slope and the
+saved contact geometry shown in the viewer. Invalid or unstable windows keep
+waiting; they do not overwrite the previous final. Forward and reverse order
+both enter this gate before releasing middle.
+
+The UI retains the last committed surface until the next commit and shows
+`in` for slope ≥0, `out` for slope <0, and the signed requested
+X offset in mm (capped at ±4 mm). This is the IK target correction;
+actual achievable displacement can be smaller under existing IK limits.
+
+`GraspDebug` now includes `surface_feedback_snapshot_id` and
+`surface_feedback_contact_points`. Rebuild the interfaces and controller,
+restart both the controller and rosbridge with the rebuilt workspace sourced,
+and refresh the UI to use the updated wire format.
+
+
+#### Pre-rotation 2: single local-X surface preview
+
+The experimental second preview and circle/ellipse comparison table have been
+removed. Pose 6 shows only `Local X · Circle`, using the final stable contact
+snapshot, actual dimensions and hand-to-world orientation. Its dark-red PCA
+reference ellipse remains; there is no separate PCA-normal/elliptical surface
+window. In/out and the requested IK correction still use the circular local-X
+controller estimate. This UI cleanup does not change rotation control gains.
+
+#### Physical thumb FK and pose-6 centroid rotation
+
+The shared left/right FK models include the measured thumb terminal length
+of 36.8 mm (formerly 31.8 mm). The right analytic Jacobian is differentiated
+at this extended endpoint; the left numerical Jacobian uses the same updated
+FK. This geometric correction affects all poses and FK-based grasp/IK/debug
+calculations, not only pose 6. Backend and UI virtual-contact construction
+no longer add another 5 mm. Their optional 9 mm radial surface approximation
+is retained for the surface visualization/height-feedback path.
+
+For pose 6's manual Rotation command, the command-time regular-grasp geometric
+centroid `cg` is the fixed pivot. For 4/5 fingers this is the signed-area
+polygon centroid on the best-fit FK plane, mapped back to hand 3D coordinates;
+it is not the arithmetic point mean or an ellipse center. The FK PCA plane
+supplies the axis, oriented toward hand +X. The controller needs no ellipse
+fit or tip-radius assumption for that pose-6 rotation frame. Moment arms use
+distance perpendicular to the axis, ||n × (p-cg)||. Rotation angle observation,
+force allocation and torque mapping use the FK endpoints with the thumb length
+already included. Existing grasp force, bounded wrench allocation, damping,
+observation and stop/error handling remain active. The centroid is a grasp
+reference, not an independently measured object center of mass.
+
+These changes do not replace continuous rotation's joint-PD sequence with
+force rotation yet. Restart the controller after rebuilding and refresh the UI;
+no additional ROS message changes are required for this correction.
+
+
+Pose-6 Rotate availability no longer depends on the old 5F ellipse-fit gate;
+the controller validates its FK plane and grasp centroid. The Moment card
+retains an absolute `Peak seen` value from received debug samples after the
+command stops, resetting for each newly observed rotation/hand/idle state.
+It is a sampled commanded-moment diagnostic, not measured physical torque;
+a short peak between debug messages may be missed. No rotation gain change
+is included in this diagnostic/UI correction.
+
+
+#### Pose-6 small-angle startup assistance
+
+At the existing gains a stationary 5F 5-degree command requests roughly
+0.1745 N.m after its reference ramp, versus 0.5236 N.m for 15 degrees (before
+force/torque limiting). Pose 6 now adds startup assistance for commands from
+5 degrees up to, but excluding, 15 degrees. At zero observed travel, the P
+request is bounded by the existing 15-degree P effort and follows the same
+smooth ramp. For 5F, forward FK motion detection now initiates a 30 ms smooth
+fade of the added part. The existing 1-degree travel cap remains a fallback.
+Both the speed-fade latch and maximum forward travel prevent re-arming after
+recoil or a stall. D damping, position hold, force/torque limits,
+1-degree stop tolerance and timeout remain unchanged. It is not an integral
+term or a continuously increased P gain; physical breakaway is unverified.
+
+The common YAML exposes `pose2_rotation_startup_min_deg`,
+`pose2_rotation_startup_reference_deg` (0 disables assistance), and
+`pose2_rotation_startup_fade_deg` (fallback travel cap). Commands below 5 degrees, commands at least
+15 degrees, and other poses retain their previous control effort. `Peak seen`
+can show the observed commanded-moment increase; it is not measured torque.
+
+
+#### Pose-6 5F rotation: point-cloud angle and FK-velocity damping
+
+For manual Rotation in pose 6 with all five fingers active, angle feedback now
+uses equal-weight planar rigid registration of all five command-time/current
+FK endpoints in the fixed initial PCA plane. Each point set's arithmetic mean
+is subtracted to separate translation from rotation. Angle is obtained by
+atan2(sum cross2D, sum dot2D), directly against the initial snapshot; it is not
+an angular-velocity integral. The grasp centroid remains the fixed control
+pivot and is not replaced by the registration mean. The former thumb-middle
+(or thumb-index) angle is retained only as a diagnostic for this 5F mode.
+Other poses and 2..4F retain their existing pair-angle path.
+
+The pose-6 angle/residual update interval is now 10 ms, but the 5-point fit runs
+synchronously without the old worker queue. The D rate is computed each
+control cycle from all five J(q)*qdot fingertip velocities, after subtracting
+translation and projecting into the fixed plane. Its low-pass filter uses
+actual elapsed time and a default 20 ms time constant. Angle updates do not
+come from this filtered rate. Thumb FK/J already include the physical 5 mm.
+
+Fit RMS is the centered 3-D mismatch after the constrained planar rotation,
+so it also detects out-of-plane changes. Initial test thresholds are:
+<=2 mm: full P drive; 2..5 mm: linear reduction; >=5 mm:
+latch controlled braking with P drive off. Independent centroid hold continues.
+Damping is kept independently of fit confidence, while ordinary grasp continues.
+A reduced-confidence fit cannot declare the angle target reached. Invalid
+geometry/velocity/configuration still ends manipulation with rotation_error;
+the existing timeout, goal latch and post-stop observation window remain.
+Small residual is repeatability of this model, not proof of true object angle.
+
+The Rotation panel displays `5F FK estimate`, the old `Pair angle`, `Fit RMS`,
+`Drive scale`, and the filtered `FK angular speed`. New debug fields require
+rebuilding interfaces/controller, restarting BOTH controller and rosbridge
+with the rebuilt workspace sourced, and refreshing the UI. Do not reuse a
+rosbridge process with the old message schema. No hand processes are restarted
+automatically by the implementation.
+
+
+#### Controlled stop for pose-6 5F Rotation
+
+Startup assistance reference is restored to 15 degrees (stationary
+5F 5-degree P request about 0.5236 N.m before limiting), retaining the controlled
+braking changes. This raises only the early-motion assistance; normal P/D
+gains and force/torque limits are unchanged. Point registration
+runs every 10 ms. Goal proximity, directional target crossing, fast approach
+within a 30 ms observation/filter horizon, large fit residual, and the normal
+rotation timeout enter a latched `rotation_braking` phase. P drive never
+restarts during braking even if the fit recovers or the hand recoils.
+
+FK damping is independent of P-drive confidence. Its allocated force field
+is checked against the current FK velocities; positive-power damping from a
+stale rate or deformed geometry is rejected. Independent centroid hold remains
+active. Braking finishes after filtered AND raw rates are at most 2 deg/s for
+50 ms and the minimum 150 ms braking window has elapsed. It is bounded
+by a 0.5 s brake window, with D effort faded over the last 20% of that window.
+Data/geometry errors still remove manipulation immediately.
+
+The UI disables Rotate during BRAKING. Completion can report REACHED,
+STOPPED after crossing, a large-fit-residual stop, or a brake timeout with
+possible residual motion. A target crossing is not proof of exact final
+angle. Peak seen includes braking moments, not only forward startup effort.
+The original ordinary grasp remains active throughout. No ROS schema change
+is needed for this stop update; restart the controller and refresh the UI.
+
+
+#### Startup assistance ends on detected FK motion
+
+Pose-6 5F manual rotation now detects forward motion when BOTH raw and filtered
+FK angular speeds exceed 2 deg/s in the commanded direction continuously for
+10 ms. Detection is evaluated even if the ramped position error temporarily
+changes sign. Once detected, a smoothstep fade removes the additional startup
+assistance over 30 ms, without waiting for one degree of travel. Detection is
+latched: slowing, stopping or reversing does not re-enable assistance within
+the command. A fresh command/cancel resets detection.
+
+The original 1-degree travel fade is retained as an upper bound; this update
+can only reduce the old assistance, never increase it. Stationary startup
+capacity, ordinary P/D, residual gating and controlled braking are unchanged.
+2..4F keep their previous travel-based assistance path. The calibration
+parameters are `pose2_rotation_startup_speed_deg_s`,
+`pose2_rotation_startup_detect_sec`, and `pose2_rotation_startup_fade_sec`.
+Invalid active settings fail closed. Restart the controller after rebuilding;
+no ROS schema or UI changes are needed. Physical motion-onset detection still
+uses FK motion as a proxy, not measured object motion.
+
+
+#### Persistent grasp-centroid hold diagnostics
+
+Pose-6 manual 5F now stores the initial corrected-FK polygon centroid as a
+persistent position reference (200 ms stable joint speed, or current valid
+centroid when Rotate starts earlier). The Rotation panel shows reference XYZ,
+ΔX/ΔY/ΔZ in mm, allocated Hold command in N, Rotation budget and hold status.
+The reference persists across subsequent Rotate commands. Holding remains
+active after angular stopping and the observation timeout, independently of
+angle-fit RMS. It pauses during partial regrasp and continuous joint-PD motion.
+New pose/release/Teaching/intentional translation clears the reference.
+
+The PD correction uses 180 N/m and 2 N·s/m gains, capped at 2 N.
+Allocation preserves ordinary grasp, then prioritizes hold over rotation within
+added-force and joint-torque budgets. More than 25 mm drift or invalid geometry
+latches a fault; selecting a new pose/releasing allows a new reference capture.
+This is FK grasp-geometry holding, not direct observation of the object center.
+The new GraspDebug fields require rebuilding, restarting BOTH controller and
+rosbridge with the new workspace sourced, and refreshing the UI.

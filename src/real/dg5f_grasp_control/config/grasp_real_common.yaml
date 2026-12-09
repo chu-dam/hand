@@ -21,6 +21,8 @@ grasp_real:
     surface_feedback_target_slope: 0.0
     surface_feedback_positive_mm: 15.0
     surface_feedback_negative_mm: 17.0
+    surface_feedback_pose2_positive_mm: 10.0
+    surface_feedback_pose2_negative_mm: 20.0
     surface_feedback_max_offset_m: 0.004
     surface_feedback_sample_sec: 0.05
 
@@ -104,12 +106,30 @@ grasp_real:
     # Rotation button: 2F..5F thumb-pair UV angle; middle preferred, otherwise index.
     ellipse_rotation_kp: 0.4
     ellipse_rotation_kd: 0.05
+    # Pose 6: startup assistance for 5..<15 deg commands; controlled braking is separate.
+    # 5F: detect forward FK speed for 10 ms, fade in 30 ms; retain the 1-deg cap.
+    pose2_rotation_startup_min_deg: 5.0
+    pose2_rotation_startup_reference_deg: 15.0  # 0 disables assistance
+    pose2_rotation_startup_fade_deg: 1.0
+    pose2_rotation_startup_speed_deg_s: 2.0
+    pose2_rotation_startup_detect_sec: 0.01
+    pose2_rotation_startup_fade_sec: 0.03
     ellipse_rotation_tolerance_deg: 1.0
     ellipse_rotation_max_deg: 45.0
     ellipse_rotation_fit_period_sec: 0.05
+    # 5F FK registration: full drive <=2 mm RMS, brake rotation >=5 mm; hold remains.
+    pose2_rotation_velocity_filter_sec: 0.02
+    pose2_rotation_angle_period_sec: 0.01
+    pose2_rotation_hold_fade_sec: 0.15
+    pose2_position_reference_settle_sec: 0.2
+    pose2_rotation_stop_speed_deg_s: 2.0
+    pose2_rotation_stop_stable_sec: 0.05
+    pose2_rotation_brake_timeout_sec: 0.5
+    pose2_rotation_fit_good_rms_m: 0.002
+    pose2_rotation_fit_bad_rms_m: 0.005
     ellipse_rotation_observation_sec: 1.5
     # FK grasp-reference hold; this is not a measurement of the object center.
-    ellipse_rotation_center_kp: 80.0
+    ellipse_rotation_center_kp: 180.0
     ellipse_rotation_center_kd: 2.0
     ellipse_rotation_center_force_limit: 2.0
 

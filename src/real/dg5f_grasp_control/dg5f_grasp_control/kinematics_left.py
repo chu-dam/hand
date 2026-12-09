@@ -3,29 +3,30 @@ import numpy as np
 from dg5f_grasp_control.hand_model import FINGER_JOINT_INDEX
 
 
+# Thumb terminal length includes the measured 5 mm extension (31.8 -> 36.8 mm).
 def tesollo_forward_kinematics(q):
     s = np.sin(q)
     c = np.cos(q)
     x = np.zeros(15, dtype=np.float64)
 
     x[0] = (
-        -0.0318 * s[1] * s[2] * s[3]
-        + 0.0318 * s[1] * c[2] * c[3]
+        -0.0368 * s[1] * s[2] * s[3]
+        + 0.0368 * s[1] * c[2] * c[3]
         + 0.0334 * s[1] * c[2]
         + 0.0381 * s[1]
         + 0.0279
     )
     x[1] = (
-        0.0318 * (s[0] * s[2] - c[0] * c[1] * c[2]) * c[3]
-        + 0.0318 * (s[0] * c[2] + s[2] * c[0] * c[1]) * s[3]
+        0.0368 * (s[0] * s[2] - c[0] * c[1] * c[2]) * c[3]
+        + 0.0368 * (s[0] * c[2] + s[2] * c[0] * c[1]) * s[3]
         + 0.0334 * s[0] * s[2]
         - 0.0334 * c[0] * c[1] * c[2]
         - 0.0381 * c[0] * c[1]
         - 0.018
     )
     x[2] = (
-        0.0318 * (s[0] * s[2] * c[1] - c[0] * c[2]) * s[3]
-        + 0.0318 * (-s[0] * c[1] * c[2] - s[2] * c[0]) * c[3]
+        0.0368 * (s[0] * s[2] * c[1] - c[0] * c[2]) * s[3]
+        + 0.0368 * (-s[0] * c[1] * c[2] - s[2] * c[0]) * c[3]
         - 0.0334 * s[0] * c[1] * c[2]
         - 0.0381 * s[0] * c[1]
         - 0.0334 * s[2] * c[0]

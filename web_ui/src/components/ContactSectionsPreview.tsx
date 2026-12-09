@@ -1,16 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { PcaSection } from "../ros/pcaGeometry";
-import type { Point3, RotationMatrix3 } from "../ros/types";
+import type { Point3, RotationMatrix3, GraspDebugMessage } from "../ros/types";
 import { fitLocalSurface } from "../ros/localSurfaceFit";
 import { rotateVectorToWorld } from "../ros/frames";
 import { localSurfacePositions, localSurfaceGrid, LOCAL_SURFACE_INDICES, surfacePositionsInWorld } from "../ros/localSurfaceGeometry";
 
 const COLORS = [0xc84b42, 0x0b8f8f, 0x5965bd, 0xd3920b, 0x7d54a5];
 
-export default function ContactSectionsPreview({ section, contacts, handToWorldRotation }: {
-  section: PcaSection | null; contacts: Point3[] | null; handToWorldRotation: RotationMatrix3;
+export default function ContactSectionsPreview({ section, contacts, handToWorldRotation, debug }: {
+  section: PcaSection | null; contacts: Point3[] | null; handToWorldRotation: RotationMatrix3; debug?: GraspDebugMessage | null;
 }) {
   const mount = useRef<HTMLDivElement>(null);
   const fit = useMemo(() => fitLocalSurface(contacts), [contacts]);
@@ -22,13 +22,12 @@ export default function ContactSectionsPreview({ section, contacts, handToWorldR
     axis: THREE.ArrowHelper; camera: THREE.PerspectiveCamera; controls: OrbitControls;
     fitPending: boolean; render: () => void;
   } | null>(null);
-  const [error, setError] = useState(false);
   useEffect(() => {
     const host = mount.current;
     if (!host) return;
     let renderer: THREE.WebGLRenderer;
     try { renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true }); }
-    catch { setError(true); return; }
+    catch (error) { console.error("3D surface preview is unavailable.", error); return; }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     host.appendChild(renderer.domElement);
     const scene = new THREE.Scene();
@@ -90,7 +89,8 @@ export default function ContactSectionsPreview({ section, contacts, handToWorldR
       current.mesh.geometry.computeBoundingBox(); bounds.union(current.mesh.geometry.boundingBox!);
       current.grid.geometry.dispose(); current.grid.geometry = new THREE.BufferGeometry();
       current.grid.geometry.setAttribute("position", new THREE.BufferAttribute(localSurfaceGrid(positions), 3));
-      const start = rotateVectorToWorld({ x: model.minX-origin.x-.006, y: 0, z: 0 }, handToWorldRotation);
+      const handStart = { x: model.minX-.006, y: model.centerY, z: model.centerZ };
+      const start = rotateVectorToWorld({ x: handStart.x-origin.x, y: handStart.y-origin.y, z: handStart.z-origin.z }, handToWorldRotation);
       const axis = rotateVectorToWorld({ x: 1, y: 0, z: 0 }, handToWorldRotation);
       current.axis.position.set(start.x, start.y, start.z); current.axis.setDirection(new THREE.Vector3(axis.x, axis.y, axis.z).normalize());
       current.axis.setLength(model.maxX-model.minX+.012, .005, .003);
@@ -119,17 +119,17 @@ export default function ContactSectionsPreview({ section, contacts, handToWorldR
     }
     current.render();
   }, [fit, contacts, section, handToWorldRotation]);
-  return <div className="surface-comparison">
-    <strong>Local surface fit · 5F</strong>
+  return <div className="surface-comparison direct-surface-preview">
+    <strong>Local X · Circle</strong>
     <div className="surface-preview-controls">
-      <small>Height: hand X · scale 1×</small>
-      {fit.radiusSlope !== undefined && <small>Radius slope: {fit.radiusSlope.toFixed(3)} mm/mm · RMS: {fit.rmsMm?.toFixed(2)} mm</small>}
-      {fit.spanMm !== undefined && <small>Observed X span: {fit.spanMm.toFixed(2)} mm</small>}
+      {debug?.surface_feedback_final_valid && Number.isFinite(debug.surface_feedback_slope) && Number.isFinite(debug.surface_feedback_offset_m) && <strong>
+        {debug.surface_feedback_slope! < 0 ? "out" : "in"} · {debug.surface_feedback_offset_m! >= 0 ? "+" : ""}{(debug.surface_feedback_offset_m!*1000).toFixed(3)} mm
+      </strong>}
+      {fit.radiusSlope !== undefined && <small>Radius slope: {fit.radiusSlope.toFixed(3)} mm/mm</small>}
     </div>
     <div className="surface-preview-content">
       <div ref={mount} className="surface-preview-canvas contact-sections-canvas"
         aria-label="Direct local-X surface fit with five virtual contact points and a dark-red dashed PCA reference" />
-      {error ? <small>3D preview is unavailable in this browser.</small> : !fit.model && <small>{fit.reason}</small>}
     </div>
   </div>;
 }

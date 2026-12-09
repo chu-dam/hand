@@ -35,7 +35,7 @@ class RegraspJ1RadiusTest(unittest.TestCase):
     def test_nine_mm_tip_offset_is_not_subtracted_twice(self):
         center = np.zeros(3)
         points = np.array([[.05, 0, 0], [.0375, 0, 0], [0, .04, 0], [0, 0, .045], [-.05, 0, 0]])
-        contacts = virtual_contacts(points, np.zeros(20), center, "right")
+        contacts = virtual_contacts(points, center)
         self.assertAlmostEqual(np.linalg.norm(contacts[1]), .0285)
         self.assertAlmostEqual(regrasp_j1_release_deg(contacts, center, 19), 9.1)
 

@@ -447,6 +447,7 @@ class GraspRealRunner:
                 self.controller.cancel_continuous_rotation()
                 self.controller.cancel_relative_rotation()
                 self.controller.cancel_relative_translation()
+                self.controller.reset_grasp_position_reference()
                 self.controller.cancel_card_grasp()
             print(
                 f"[TEACHING_MODE] ON -> {COMPENSATION_MODE_NAMES[mode]}; "

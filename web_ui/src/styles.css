@@ -1588,3 +1588,11 @@ input[type="range"] { accent-color: var(--teal); }
 @media (max-width: 600px) { .fullscreen-direction-button { left: 18px; bottom: 120px; } }
 
 .contact-sections-canvas { height: 220px; }
+
+.direct-surface-preview { top: 12px; bottom: 60px; max-height: none; }
+.direct-surface-preview .surface-preview-content { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+.direct-surface-preview .contact-sections-canvas { flex: 1; height: auto; min-height: 0; }
+.direct-surface-preview .surface-preview-content > small { flex-shrink: 0; }
+
+.grasp-position-hold { margin-top: 8px; padding: 8px 0; border-top: 1px solid var(--line); font-size: 11px; }
+.grasp-position-hold > small { display: block; margin: 5px 0; }

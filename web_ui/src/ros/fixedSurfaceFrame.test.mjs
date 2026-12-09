@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { surfaceFrameFromSection, fitInSurfaceFrame, surfacePositionsToHand } from "./fixedSurfaceFrame.ts";
+import { surfaceFrameFromSection, fitInSurfaceFrame, fitCircularInSurfaceFrame, surfacePositionsToHand } from "./fixedSurfaceFrame.ts";
 import { surfaceFitFromDebug } from "./localSurfaceFit.ts";
 import { localSurfacePositions } from "./localSurfaceGeometry.ts";
 
@@ -61,3 +61,28 @@ for (let i = 0; i < ellipseMesh.length; i += 3) {
 assert(Math.abs(ellipseFrame.scaleU*ellipseFrame.scaleV-1) < 1e-12);
 assert.equal(fitInSurfaceFrame(ellipseDebug, { ...ellipseFrame, scaleU: NaN }).model, undefined);
 console.log("UV ellipse checks passed: fixed PCA ratio, signed taper recovery, area-preserving units and mesh transform");
+
+// Axis comparison must rotate the same contacts, without rescaling by the PCA axis ratio.
+const circular = fitCircularInSurfaceFrame(transformed.fingertip_positions, ellipseFrame);
+assert(Math.abs(circular.radiusSlope-expected.radiusSlope) < 1e-10);
+assert(Math.abs(circular.spanMm-expected.spanMm) < 1e-10);
+const signFlipped = fitCircularInSurfaceFrame(transformed.fingertip_positions, flipped);
+assert(Math.abs(signFlipped.radiusSlope-circular.radiusSlope) < 1e-10);
+assert.equal(fitCircularInSurfaceFrame(flat.fingertip_positions, frame).model, undefined);
+assert(fitCircularInSurfaceFrame(flat.fingertip_positions, frame).spanMm < 2);
+assert.equal(fitCircularInSurfaceFrame(null, frame).model, undefined);
+console.log("Circular PCA-normal comparison checks passed: slope/height recovery, no ellipse rescaling, normal sign and low-span rejection");
+
+// The comparison mesh uses unit UV scales even when the reference PCA ellipse is noncircular.
+const normalMesh = localSurfacePositions(circular.model);
+const unitFrame = { ...ellipseFrame, scaleU: 1, scaleV: 1 };
+const normalHandMesh = surfacePositionsToHand(normalMesh, unitFrame);
+for (let i = 0; i < normalMesh.length; i += 3) {
+  const d = { x: normalHandMesh[i]-unitFrame.origin.x,
+    y: normalHandMesh[i+1]-unitFrame.origin.y, z: normalHandMesh[i+2]-unitFrame.origin.z };
+  const project = axis => d.x*axis.x+d.y*axis.y+d.z*axis.z;
+  assert(Math.abs(project(unitFrame.n)-normalMesh[i]) < 1e-8);
+  assert(Math.abs(project(unitFrame.u)-normalMesh[i+1]) < 1e-8);
+  assert(Math.abs(project(unitFrame.v)-normalMesh[i+2]) < 1e-8);
+}
+console.log("PCA-normal preview mesh checks passed: model-to-hand mapping preserves height and circular section dimensions");

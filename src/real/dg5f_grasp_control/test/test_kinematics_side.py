@@ -45,6 +45,22 @@ class KinematicsSideTest(unittest.TestCase):
                 atol=1e-9,
             )
 
+    def test_thumb_physical_length_is_in_fk_and_jacobian(self):
+        for side, model, sign in [("left", kinematics_left, -1), ("right", kinematics_right, 1)]:
+            with self.subTest(side=side):
+                q = np.zeros(20)
+                np.testing.assert_allclose(model.tip_position(q, 1), [.0279, sign*.1263, .0298], atol=1e-12)
+                q[0] = np.pi/2
+                np.testing.assert_allclose(model.tip_position(q, 1), [.0279, sign*.018, .0298+sign*.1083], atol=1e-12)
+                for q in [np.zeros(20), np.linspace(-.6, .8, 20), np.linspace(.4, -.7, 20)]:
+                    for finger in range(1, 6):
+                        numeric = np.empty((3, 4))
+                        for col, index in enumerate(range(4*(finger-1), 4*finger)):
+                            plus, minus = q.copy(), q.copy()
+                            plus[index] += 1e-7; minus[index] -= 1e-7
+                            numeric[:, col] = (model.tip_position(plus, finger)-model.tip_position(minus, finger))/2e-7
+                        np.testing.assert_allclose(model.tip_jacobian(q, finger), numeric, atol=1e-9, rtol=0.)
+
     def test_invalid_side_is_rejected(self):
         with self.assertRaises(ValueError):
             kinematics.set_hand_side("invalid")

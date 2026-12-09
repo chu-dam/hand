@@ -226,6 +226,8 @@ def build_grasp_debug_message(
     message = GraspDebug()
     message.surface_feedback_valid = controller.surface_feedback_slope is not None
     message.surface_feedback_final_valid = controller.surface_feedback_final_valid
+    message.surface_feedback_snapshot_id = controller.surface_feedback_snapshot_id
+    message.surface_feedback_contact_points = [_point(p) for p in controller.surface_feedback_contact_points]
     message.surface_feedback_slope = float(controller.surface_feedback_slope or 0.)
     message.surface_feedback_offset_m = float(controller.surface_feedback_offset_m)
     message.surface_feedback_applied_m = controller.surface_feedback_applied_m.tolist()
@@ -252,6 +254,18 @@ def build_grasp_debug_message(
     message.relative_rotation_axis = _vector(relative_rotation_axis)
     message.relative_rotation_target_rad = float(relative_rotation_target_rad)
     message.relative_rotation_current_rad = float(relative_rotation_current_rad)
+    message.rotation_pointcloud_valid = controller.rotation_pointcloud_valid
+    message.rotation_pair_angle_valid = bool(controller.rotation_pair_angle_valid)
+    message.rotation_pair_angle_rad = float(controller.rotation_pair_angle_rad)
+    message.rotation_fit_rms_m = float(controller.rotation_fit_rms_m)
+    message.rotation_fit_drive_scale = float(controller.rotation_fit_drive_scale)
+    message.grasp_position_reference_valid = controller.grasp_position_reference is not None
+    message.grasp_position_hold_active = controller.grasp_position_hold_active
+    message.grasp_position_reference = _point(controller.grasp_position_reference if controller.grasp_position_reference is not None else np.zeros(3))
+    message.grasp_position_error = _vector(controller.grasp_position_error)
+    message.grasp_position_force = _vector(controller.grasp_position_force)
+    message.grasp_position_rotation_scale = float(controller.grasp_position_rotation_scale)
+    message.grasp_position_status = controller.grasp_position_status
     message.relative_rotation_error_rad = float(relative_rotation_error_rad)
     message.relative_rotation_angular_velocity = float(
         relative_rotation_angular_velocity

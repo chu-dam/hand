@@ -5,24 +5,17 @@ import numpy as np
 from dg5f_grasp_control.kinematics import tip_jacobian, tip_position
 
 
-def virtual_contacts(points, q, center, side):
-    points, q, center = (np.asarray(value, dtype=float) for value in (points, q, center))
-    if (points.shape != (5, 3) or q.shape != (20,) or center.shape != (3,)
-            or not np.all(np.isfinite(np.r_[points.ravel(), q, center]))):
+def virtual_contacts(points, center):
+    """FK already includes the physical thumb length; apply only the 9 mm radial offset."""
+    points, center = (np.asarray(value, dtype=float) for value in (points, center))
+    if (points.shape != (5, 3) or center.shape != (3,)
+            or not np.all(np.isfinite(np.r_[points.ravel(), center]))):
         return None
-    a, b, c, d = q[:4]
-    direction = np.array([
-        -np.sin(b)*np.cos(c+d),
-        -np.sin(a)*np.sin(c+d)+np.cos(a)*np.cos(b)*np.cos(c+d),
-        np.sin(a)*np.cos(b)*np.cos(c+d)+np.cos(a)*np.sin(c+d),
-    ])
-    origins = points.copy()
-    origins[0] += .005*direction*(1 if side == "right" else -1)
-    inward = center-origins
+    inward = center-points
     distances = np.linalg.norm(inward, axis=1)
     if np.any(distances <= .009):
         return None
-    return origins+.009*inward/distances[:, None]
+    return points+.009*inward/distances[:, None]
 
 
 def regrasp_j1_release_deg(contacts, center, upper_deg):
@@ -70,15 +63,17 @@ def radius_slope(points):
     return slope if np.isfinite(slope) else None
 
 
-def slope_to_offset(slope, cfg):
+def slope_to_offset(slope, cfg, pose_type=None):
     if slope is None or not np.isfinite(slope) or not cfg.surface_feedback_enabled:
         return 0.
-    parameters = [cfg.surface_feedback_target_slope, cfg.surface_feedback_positive_mm,
-                  cfg.surface_feedback_negative_mm, cfg.surface_feedback_max_offset_m]
+    target = 0. if pose_type == 6 else cfg.surface_feedback_target_slope
+    positive = cfg.surface_feedback_pose2_positive_mm if pose_type == 6 else cfg.surface_feedback_positive_mm
+    negative = cfg.surface_feedback_pose2_negative_mm if pose_type == 6 else cfg.surface_feedback_negative_mm
+    parameters = [target, positive, negative, cfg.surface_feedback_max_offset_m]
     if not np.all(np.isfinite(parameters)) or min(parameters[1:]) < 0:
         return 0.
-    error = slope-cfg.surface_feedback_target_slope
-    gain = cfg.surface_feedback_positive_mm if error > 0 else cfg.surface_feedback_negative_mm
+    error = slope-target
+    gain = positive if error > 0 else negative
     return float(np.clip(error*gain*.001, -cfg.surface_feedback_max_offset_m, cfg.surface_feedback_max_offset_m))
 
 

@@ -276,6 +276,11 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         controller._set_continuous_rotation_phase("blind_grasp_settle", 2.)
 
         controller._process_continuous_rotation(2.501)
+        self.assertEqual(controller.continuous_rotation_phase, "blind_surface_estimate")
+        self.assertEqual(controller.use_fingers, [1, 2, 3, 4, 5])
+        with patch.object(controller, "_surface_slope_stable", return_value=True):
+            controller._process_continuous_rotation(2.502)
+            controller._process_continuous_rotation(2.7)
         self.assertEqual(controller.continuous_rotation_phase, "blind_middle_release")
 
         middle = np.asarray(FINGER_JOINT_INDEX[3], dtype=int)
@@ -284,11 +289,11 @@ class ContinuousRotationPoseSequenceTest(unittest.TestCase):
         self.assertEqual(controller.continuous_rotation_phase, "blind_middle_release")
         self.assertTrue(np.all(np.isfinite(target[middle])))
 
-        self.finish_blind_motion(controller, (3,), 2.502)
+        self.finish_blind_motion(controller, (3,), 2.701)
         self.assertEqual(controller.use_fingers, [1, 2, 3, 4, 5])
         self.assertEqual(controller.continuous_rotation_phase, "blind_middle_regrasp")
 
-        self.finish_blind_motion(controller, (3,), 2.585)
+        self.finish_blind_motion(controller, (3,), 2.784)
         self.assertEqual(controller.use_fingers, [1, 3, 5])
         self.assertEqual(controller.continuous_rotation_phase, "blind_index_ring_release")
 

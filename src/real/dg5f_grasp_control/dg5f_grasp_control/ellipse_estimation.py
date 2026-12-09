@@ -41,6 +41,56 @@ def allocate_rotation_wrench(points, center, axis, moment, hold_force, force_lim
     return rotation * scale, hold * scale
 
 
+def allocate_damped_rotation_wrench(points, velocities, center, axis, drive_moment, damping_moment, hold_force, force_limit):
+    """Keep braking separate from drive confidence and reject positive-power damping."""
+    velocities = np.asarray(velocities, dtype=float)
+    points = np.asarray(points, dtype=float)
+    if velocities.shape != points.shape or not np.all(np.isfinite(velocities)):
+        return None
+    braking = allocate_rotation_wrench(points, center, axis, damping_moment, np.zeros(3), force_limit)
+    if braking is None:
+        return None
+    # A delayed rate or deformed cloud must not turn the D term into an energy source.
+    if float(np.sum(braking[0]*velocities)) > 1e-12:
+        damping_moment = 0.
+    return allocate_rotation_wrench(points, center, axis, drive_moment+damping_moment, hold_force, force_limit)
+
+
+def prioritize_hold_forces(base, hold, rotation, jacobians, torque_limits, force_limit):
+    """Preserve baseline grasp, fit hold first, then fit rotation into remaining limits."""
+    base, hold, rotation, jacobians, torque_limits = (
+        np.asarray(v, dtype=float) for v in (base, hold, rotation, jacobians, torque_limits))
+    n = len(base)
+    if (n == 0 or base.shape != (n, 3) or hold.shape != base.shape or rotation.shape != base.shape
+            or jacobians.shape != (n, 3, 4) or torque_limits.shape != (n, 4)
+            or not all(np.all(np.isfinite(v)) for v in (base, hold, rotation, jacobians, torque_limits))
+            or np.any(torque_limits <= 0) or not np.isfinite(force_limit) or force_limit <= 0):
+        return None
+    base_tau = np.einsum("nij,ni->nj", jacobians, base)
+    if np.any(np.abs(base_tau) > torque_limits+1e-9):
+        # Already-saturated grasp is left unchanged; manipulation has no reliable torque budget.
+        return np.zeros_like(rotation), np.zeros_like(hold), 0., 0.
+
+    def scale(current_force, delta_force, current_tau):
+        amount = 1.
+        delta_tau = np.einsum("nij,ni->nj", jacobians, delta_force)
+        for c, d, bound in zip(current_tau.ravel(), delta_tau.ravel(), torque_limits.ravel()):
+            if abs(d) > 1e-12:
+                amount = min(amount, (bound-c)/d if d > 0 else (-bound-c)/d)
+        for c, d in zip(current_force, delta_force):
+            a = float(d @ d)
+            if a > 1e-18:
+                b = float(2*c @ d)
+                constant = float(c @ c-force_limit**2)
+                amount = min(amount, (-b+np.sqrt(max(0., b*b-4*a*constant)))/(2*a))
+        return float(np.clip(amount, 0., 1.))
+
+    hold_scale = scale(np.zeros_like(hold), hold, base_tau)
+    hold = hold*hold_scale
+    rotation_scale = scale(hold, rotation, base_tau+np.einsum("nij,ni->nj", jacobians, hold))
+    return rotation*rotation_scale, hold, rotation_scale, hold_scale
+
+
 @dataclass
 class RotationFrame:
     center: np.ndarray
@@ -50,11 +100,11 @@ class RotationFrame:
 
 
 def grasp_rotation_frame(points, center, normal_hint):
-    """Use the grasp plane for 3/4F; 2F needs the configured palm normal."""
+    """Use the FK grasp plane for 3..5F; 2F needs the configured palm normal."""
     points = np.asarray(points, dtype=float)
     center = np.asarray(center, dtype=float)
     normal = np.asarray(normal_hint, dtype=float)
-    if (points.ndim != 2 or points.shape[1] != 3 or not 2 <= len(points) <= 4
+    if (points.ndim != 2 or points.shape[1] != 3 or not 2 <= len(points) <= 5
             or center.shape != (3,) or normal.shape != (3,)
             or not all(np.all(np.isfinite(x)) for x in (points, center, normal))):
         return None
@@ -211,3 +261,39 @@ def estimate_thumb_pair_rotation(start_points, current_points, initial, finger_i
     sine = float(before[0] * after[1] - before[1] * after[0])
     cosine = float(np.dot(before, after))
     return float(np.arctan2(sine, cosine))
+
+
+def estimate_planar_cloud_rotation(start_points, current_points, frame):
+    """Equal-weight 5F planar registration; return angle and centered 3-D RMS in meters."""
+    start, current = (np.asarray(p, dtype=float) for p in (start_points, current_points))
+    if (start.shape != (5, 3) or current.shape != (5, 3)
+            or not np.all(np.isfinite([start, current]))):
+        return None
+    basis = np.column_stack((frame.u, frame.v))
+    a, b = start-start.mean(axis=0), current-current.mean(axis=0)
+    auv, buv = a @ basis, b @ basis
+    sine = float(np.sum(auv[:, 0]*buv[:, 1]-auv[:, 1]*buv[:, 0]))
+    cosine = float(np.sum(auv*buv))
+    if np.hypot(sine, cosine) <= 1e-12:
+        return None
+    angle = float(np.arctan2(sine, cosine))
+    n = frame.normal
+    predicted = (a*np.cos(angle)+np.cross(n, a)*np.sin(angle)
+                 + np.outer(a @ n, n)*(1.-np.cos(angle)))
+    rms = float(np.sqrt(np.mean(np.sum((b-predicted)**2, axis=1))))
+    return angle, rms
+
+
+def planar_cloud_angular_velocity(points, velocities, frame):
+    """Least-squares angular rate from FK velocities, with translation removed."""
+    points, velocities = (np.asarray(p, dtype=float) for p in (points, velocities))
+    if (points.shape != (5, 3) or velocities.shape != (5, 3)
+            or not np.all(np.isfinite([points, velocities]))):
+        return None
+    basis = np.column_stack((frame.u, frame.v))
+    p = (points-points.mean(axis=0)) @ basis
+    v = (velocities-velocities.mean(axis=0)) @ basis
+    spread = float(np.sum(p*p))
+    if spread <= 1e-12:
+        return None
+    return float(np.sum(p[:, 0]*v[:, 1]-p[:, 1]*v[:, 0])/spread)

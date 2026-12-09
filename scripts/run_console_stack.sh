@@ -160,6 +160,12 @@ ros2 pkg prefix rosbridge_server >/dev/null 2>&1 \
   || die "rosbridge_server를 찾을 수 없습니다. ros-humble-rosbridge-suite를 설치하세요."
 
 if port_listening 9090; then
+  # A rebuilt ROS message library cannot replace the copy loaded by an old bridge.
+  while IFS= read -r bridge_pid; do
+    if rg -q '/dg5f_grasp_interfaces/.* \(deleted\)$' "/proc/${bridge_pid}/maps" 2>/dev/null; then
+      die "기존 rosbridge가 재빌드 전 GraspDebug 라이브러리를 사용 중입니다. rosbridge를 종료한 뒤 현재 workspace를 source하고 다시 실행하세요."
+    fi
+  done < <(pgrep -f '[/]rosbridge_server/rosbridge_websocket' || true)
   BRIDGE_REUSED=true
   log "기존 rosbridge 재사용 · 127.0.0.1:9090"
 fi

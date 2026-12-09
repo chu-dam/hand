@@ -18,6 +18,7 @@ import { pcaSectionFromDebug, type PcaSection } from "../ros/pcaGeometry";
 import TriangleHeightPanel from "./TriangleHeightPanel";
 import SurfacePreview from "./SurfacePreview";
 import ContactSectionsPreview from "./ContactSectionsPreview";
+import { surfaceSnapshotFromDebug } from "../ros/surfaceSnapshot";
 import { virtualContactsFromDebug } from "../ros/virtualContacts";
 import { surfaceFrameFromSection, fitInSurfaceFrame, surfacePositionsToHand, type SurfaceFrame } from "../ros/fixedSurfaceFrame";
 import { surfaceFitFromDebug } from "../ros/localSurfaceFit";
@@ -425,7 +426,10 @@ export function HandScene3D({
   const latestJointState = useRef(jointState);
   const latestDebug = useRef(debug);
   const latestHandToWorldRotation = useRef(handToWorldRotation);
-  const contacts = useMemo(() => virtualContactsFromDebug(debug, jointState, handSide), [debug, jointState, handSide]);
+  const snapshot = useMemo(() => surfaceSnapshotFromDebug(debug),
+    [handSide, debug?.pose_type, debug?.surface_feedback_snapshot_id, debug?.surface_feedback_final_valid, debug?.surface_feedback_valid]);
+  const contacts = useMemo(() => debug?.pose_type === 6 ? snapshot
+    : virtualContactsFromDebug(debug), [debug, jointState, handSide, snapshot]);
   const latestContacts = useRef(contacts);
   const latestShowSurface = useRef(true);
   const referenceFrame = useMemo(() => {
@@ -1049,7 +1053,7 @@ export function HandScene3D({
 
         {debug?.pose_type === 6 && <ContactSectionsPreview
           section={contacts?.section ?? null} contacts={contacts?.debug.fingertip_positions ?? null}
-          handToWorldRotation={handToWorldRotation} />}
+          handToWorldRotation={handToWorldRotation} debug={debug} />}
         {debug?.pose_type !== 6 && <>
           <SurfacePreview model={uvnFit?.model ?? null} frame={referenceFrame}
             reason={uvnFit?.reason ?? "Waiting for a valid 5F PCA plane"} />

@@ -50,6 +50,8 @@ export interface GraspDebugMessage {
   fingertip_positions: Point3[];
   surface_feedback_valid?: boolean;
   surface_feedback_final_valid?: boolean;
+  surface_feedback_snapshot_id?: number;
+  surface_feedback_contact_points?: Point3[];
   surface_feedback_slope?: number;
   surface_feedback_offset_m?: number;
   surface_feedback_applied_m?: number[];
@@ -65,6 +67,18 @@ export interface GraspDebugMessage {
   relative_rotation_error_rad?: number;
   relative_rotation_angular_velocity?: number;
   relative_rotation_command_moment?: number;
+  rotation_pointcloud_valid?: boolean;
+  rotation_pair_angle_valid?: boolean;
+  rotation_pair_angle_rad?: number;
+  rotation_fit_rms_m?: number;
+  rotation_fit_drive_scale?: number;
+  grasp_position_reference_valid?: boolean;
+  grasp_position_hold_active?: boolean;
+  grasp_position_reference?: Point3;
+  grasp_position_error?: Point3;
+  grasp_position_force?: Point3;
+  grasp_position_rotation_scale?: number;
+  grasp_position_status?: string;
   relative_rotation_phase?: string;
   relative_rotation_control_mode?: string;
   relative_translation_start_centroid?: Point3;

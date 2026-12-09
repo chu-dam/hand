@@ -13,6 +13,7 @@ from dg5f_grasp_control.grasp_policy import (
     BASE_JOINT_TAU_LIMIT,
     GraspPolicy,
     GraspPolicyResult,
+    polygon_centroid_3d,
 )
 from dg5f_grasp_control.hand_model import (
     FINGER_AVOIDANCE_JOINT_LOCAL_INDEX,
@@ -33,7 +34,7 @@ from dg5f_grasp_control.poses import (
     RIGHT_HAND_CONTINUOUS_ROTATION_POSE,
     get_pose_type_targets,
 )
-from dg5f_grasp_control.ellipse_estimation import fit_ellipse_section, estimate_thumb_pair_rotation, grasp_rotation_frame, allocate_rotation_wrench
+from dg5f_grasp_control.ellipse_estimation import fit_ellipse_section, estimate_thumb_pair_rotation, grasp_rotation_frame, allocate_rotation_wrench, allocate_damped_rotation_wrench, prioritize_hold_forces, estimate_planar_cloud_rotation, planar_cloud_angular_velocity
 from dg5f_grasp_control.surface_feedback import virtual_contacts, radius_slope, slope_to_offset, regrasp_x_ik, regrasp_j1_release_deg
 
 FINGER_SWITCH_VIA_THREE_DELAY = 0.5
@@ -238,12 +239,15 @@ class GraspController:
         self.blind_pinky_reference_center = None
         self.blind_reverse_base_q = None
         self.surface_feedback_slope = None
+        self.surface_feedback_contact_points = np.empty((0, 3))
+        self._surface_latest_contacts = None
         self.surface_feedback_offset_m = 0.
         self.surface_feedback_applied_m = np.zeros(5)
         self.surface_feedback_ik_status = "IDLE"
         self.surface_feedback_final_valid = False
         self.surface_feedback_applied_valid = np.zeros(5, dtype=bool)
         self.surface_feedback_samples = deque(maxlen=5)
+        self.surface_feedback_snapshot_id = 0
         self.blind_cached_j1_release_deg = None
         self.blind_measured_j1_release_deg = None
         self.pose_type = 1
@@ -307,6 +311,22 @@ class GraspController:
         self.relative_rotation_axis = np.zeros(3, dtype=np.float64)
         self.relative_rotation_last_wrapped_angle = None
         self.relative_rotation_reference_progress = 0.0
+        self.rotation_startup_travel_rad = 0.0
+        self.rotation_startup_motion_since = None
+        self.rotation_startup_fade_started_at = None
+        self.rotation_pointcloud_valid = False
+        self.rotation_pair_angle_valid = False
+        self.rotation_pair_angle_rad = 0.0
+        self.rotation_fit_rms_m = 0.0
+        self.rotation_fit_drive_scale = 0.0
+        self.rotation_velocity_updated_at = None
+        self.rotation_raw_angular_velocity = 0.0
+        self.rotation_fk_velocities = None
+        self.rotation_brake_started_at = None
+        self.rotation_brake_stable_since = None
+        self.rotation_brake_reason = "rotation_stopped"
+        self.rotation_brake_hold_force = np.zeros(3)
+        self.rotation_last_hold_force = np.zeros(3)
         self.rotation_ellipse = None
         self.rotation_ellipse_updated_at = None
         self.ellipse_fit_executor = None
@@ -316,6 +336,7 @@ class GraspController:
         self.rotation_center_error = np.zeros(3)
         self.rotation_center_velocity = np.zeros(3)
         self.rotation_center_hold_forces = {}
+        self.reset_grasp_position_reference()
         self.continuous_rotation_active = False
         self.continuous_rotation_phase = "idle"
         self.continuous_rotation_phase_started_at = None
@@ -397,6 +418,90 @@ class GraspController:
             raise ValueError("alpha1 must be finite and >= 0")
         self.update_config(replace(self.cfg, alpha1=float(alpha1)))
 
+    def reset_grasp_position_reference(self):
+        self.grasp_position_reference = None
+        self.grasp_position_error = np.zeros(3)
+        self.grasp_position_velocity = np.zeros(3)
+        self.grasp_position_force = np.zeros(3)
+        self.grasp_position_last_centroid = None
+        self.grasp_position_updated_at = None
+        self.grasp_position_stable_since = None
+        self.grasp_position_hold_active = False
+        self.grasp_position_fault = False
+        self.grasp_position_status = "WAIT_REFERENCE"
+        self.grasp_position_rotation_scale = 1.
+
+    def _capture_grasp_position_reference(self, centroid, now):
+        if self.grasp_position_reference is not None:
+            return
+        centroid = np.asarray(centroid, dtype=float)
+        if centroid.shape != (3,) or not np.all(np.isfinite(centroid)):
+            return
+        self.grasp_position_reference = centroid.copy()
+        self.grasp_position_last_centroid = centroid.copy()
+        self.grasp_position_updated_at = now
+        self._log(f"[GRASP_POSITION] captured FK centroid mm={np.round(1000*centroid, 3).tolist()}")
+
+    def _update_grasp_position_hold(self, tip_positions, now):
+        self.grasp_position_force[:] = 0.
+        if self.grasp_position_fault:
+            return False
+        parameters = [self.cfg.pose2_position_reference_settle_sec,
+                      self.cfg.pose2_rotation_velocity_filter_sec,
+                      self.cfg.ellipse_rotation_center_kp, self.cfg.ellipse_rotation_center_kd,
+                      self.cfg.ellipse_rotation_center_force_limit,
+                      self.cfg.relative_rotation_position_error_limit_m,
+                      self.cfg.pose2_rotation_angle_period_sec]
+        if (not np.isfinite(now) or not np.all(np.isfinite(parameters)) or min(parameters) < 0
+                or min(parameters[1], parameters[4], parameters[5], parameters[6]) <= 0
+                or set(tip_positions) != {1, 2, 3, 4, 5}):
+            self.grasp_position_status = "INVALID_GEOMETRY_OR_CONFIG"
+            self.grasp_position_fault = True
+            return False
+        if self.grasp_position_reference is None:
+            if np.max(np.abs(self.hand_qdot)) > self.cfg.blind_joint_velocity_threshold_rad_s:
+                self.grasp_position_stable_since = None
+                self.grasp_position_status = "WAIT_STABLE_5F"
+                return False
+            if self.grasp_position_stable_since is None:
+                self.grasp_position_stable_since = now
+            if now-self.grasp_position_stable_since+1e-9 < parameters[0]:
+                self.grasp_position_status = "WAIT_STABLE_5F"
+                return False
+        dt = None if self.grasp_position_updated_at is None else now-self.grasp_position_updated_at
+        if dt is not None and dt < 0:
+            self.grasp_position_status = "INVALID_TIME"
+            self.grasp_position_fault = True
+            return False
+        if dt is None or dt+1e-9 >= self.cfg.pose2_rotation_angle_period_sec:
+            try:
+                centroid = polygon_centroid_3d(np.array([tip_positions[i] for i in range(1, 6)]))
+            except (ValueError, np.linalg.LinAlgError):
+                self.grasp_position_status = "INVALID_GEOMETRY"
+                self.grasp_position_fault = True
+                return False
+            if not np.all(np.isfinite(centroid)):
+                self.grasp_position_status = "INVALID_GEOMETRY"
+                self.grasp_position_fault = True
+                return False
+            self._capture_grasp_position_reference(centroid, now)
+            if dt is not None and dt > 0 and self.grasp_position_last_centroid is not None:
+                alpha = -np.expm1(-dt/parameters[1])
+                raw = (centroid-self.grasp_position_last_centroid)/dt
+                self.grasp_position_velocity += alpha*(raw-self.grasp_position_velocity)
+            self.grasp_position_error = centroid-self.grasp_position_reference
+            self.grasp_position_last_centroid = centroid.copy()
+            self.grasp_position_updated_at = now
+        if np.linalg.norm(self.grasp_position_error) > parameters[5]:
+            self.grasp_position_status = "REFERENCE_LOST"
+            self.grasp_position_fault = True
+            return False
+        force = -parameters[2]*self.grasp_position_error-parameters[3]*self.grasp_position_velocity
+        force *= min(1., parameters[4]/max(np.linalg.norm(force), 1e-12))
+        self.grasp_position_force = force
+        self.grasp_position_status = "ACTIVE"
+        return True
+
     def cancel_relative_rotation(self) -> None:
         """Cancel the stored generic relative-rotation request."""
 
@@ -412,6 +517,22 @@ class GraspController:
         self.relative_rotation_axis[:] = 0.0
         self.relative_rotation_last_wrapped_angle = None
         self.relative_rotation_reference_progress = 0.0
+        self.rotation_startup_travel_rad = 0.0
+        self.rotation_startup_motion_since = None
+        self.rotation_startup_fade_started_at = None
+        self.rotation_pointcloud_valid = False
+        self.rotation_pair_angle_valid = False
+        self.rotation_pair_angle_rad = 0.0
+        self.rotation_fit_rms_m = 0.0
+        self.rotation_fit_drive_scale = 0.0
+        self.rotation_velocity_updated_at = None
+        self.rotation_raw_angular_velocity = 0.0
+        self.rotation_fk_velocities = None
+        self.rotation_brake_started_at = None
+        self.rotation_brake_stable_since = None
+        self.rotation_brake_reason = "rotation_stopped"
+        self.rotation_brake_hold_force = np.zeros(3)
+        self.rotation_last_hold_force = np.zeros(3)
         self.rotation_ellipse = None
         self.rotation_ellipse_updated_at = None
         if self.ellipse_fit_future is not None:
@@ -490,6 +611,8 @@ class GraspController:
         self.surface_feedback_applied_valid[:] = False
         self.surface_feedback_samples.clear()
         self.surface_feedback_slope = None
+        self.surface_feedback_contact_points = np.empty((0, 3))
+        self._surface_latest_contacts = None
         self.surface_feedback_offset_m = 0.
         self.surface_feedback_applied_m[:] = 0.
         self.surface_feedback_ik_status = "IDLE"
@@ -719,6 +842,14 @@ class GraspController:
         return adjusted
 
     def _start_blind_middle_release(self, now: float) -> None:
+        if self.pose_type == 6:
+            if set(self.use_fingers) != {1, 2, 3, 4, 5}:
+                self.apply_grasp_type(5, now, internal=True)
+            self._set_continuous_rotation_phase("blind_surface_estimate", now)
+            return
+        self._release_blind_middle(now)
+
+    def _release_blind_middle(self, now: float) -> None:
         self.use_fingers = [1, 2, 4, 5]
         self.policy = GraspPolicy(self.use_fingers, self.cfg)
         self.active_finger_count = 4
@@ -778,20 +909,25 @@ class GraspController:
         self._set_continuous_rotation_phase(
             "blind_thumb_down" if self.blind_use_tactile_feedback else "blind_thumb_release", now)
 
-    def _capture_blind_pinky_center(self, *, log=True):
+    def _capture_blind_pinky_center(self, *, log=True, estimate=False):
         if self.state != "GROPED_GRASP" or set(self.use_fingers) != {1, 2, 3, 4, 5}:
             return
         points = np.array([tip_position(self.hand_q, i) for i in range(1, 6)])
         section = fit_ellipse_section(points)
         self.blind_pinky_reference_center = None if section is None else section.center.copy()
-        contacts = None if section is None else virtual_contacts(points, self.hand_q, section.center, self.cfg.hand_side)
+        contacts = None if section is None else virtual_contacts(points, section.center)
         self.blind_measured_j1_release_deg = regrasp_j1_release_deg(
             contacts, None if section is None else section.center, self.cfg.blind_finger_j1_release_deg)
+        if self.pose_type == 6 and not estimate:
+            if log and not self.surface_feedback_final_valid:
+                self.blind_cached_j1_release_deg = self.blind_measured_j1_release_deg
+            return None
+        self._surface_latest_contacts = contacts
         measured_slope = radius_slope(contacts)
         if log and not self.surface_feedback_final_valid:
             self.blind_cached_j1_release_deg = self.blind_measured_j1_release_deg
             self.surface_feedback_slope = measured_slope
-            self.surface_feedback_offset_m = slope_to_offset(measured_slope, self.cfg)
+            self.surface_feedback_offset_m = slope_to_offset(measured_slope, self.cfg, self.pose_type)
             self.surface_feedback_applied_m[:] = 0.
             self.surface_feedback_applied_valid[:] = False
             self.surface_feedback_ik_status = "READY" if measured_slope is not None else "NO_VALID_SLOPE"
@@ -807,13 +943,14 @@ class GraspController:
                 samples.clear()
             elif elapsed+1e-9 < interval:
                 return False
-        slope = self._capture_blind_pinky_center(log=False)
+        slope = self._capture_blind_pinky_center(log=False, estimate=self.pose_type == 6)
         if (self.state != "GROPED_GRASP" or set(self.use_fingers) != {1, 2, 3, 4, 5}
                 or slope is None or not np.isfinite(slope)):
             samples.clear()
             self.surface_feedback_ik_status = "WAIT_VALID_5F_SLOPE"
             return False
-        samples.append((float(now), float(slope)))
+        samples.append((float(now), float(slope), self._surface_latest_contacts.copy())
+                       if self.pose_type == 6 else (float(now), float(slope)))
         self.surface_feedback_ik_status = f"WAIT_STABLE_5F_{len(samples)}/5"
         if len(samples) < 5:
             return False
@@ -821,8 +958,18 @@ class GraspController:
         mean = float(values.mean())
         if np.max(np.abs(values-mean)) > .006+1e-12:
             return False
+        if self.pose_type == 6:
+            contacts = np.mean([sample[2] for sample in samples], axis=0)
+            # Fit and feedback share the exact final contact snapshot shown by the UI.
+            final_slope = radius_slope(contacts)
+            if final_slope is None or not np.isfinite(final_slope):
+                self.surface_feedback_ik_status = "WAIT_VALID_5F_SNAPSHOT"
+                return False
+            mean = final_slope
+            self.surface_feedback_contact_points = contacts.copy()
+            self.surface_feedback_snapshot_id += 1
         self.surface_feedback_slope = mean
-        self.surface_feedback_offset_m = slope_to_offset(mean, self.cfg)
+        self.surface_feedback_offset_m = slope_to_offset(mean, self.cfg, self.pose_type)
         self.surface_feedback_final_valid = True
         if self.blind_initial_grasp_q is None:
             self.blind_initial_grasp_q = self.hand_q.copy()
@@ -1004,6 +1151,15 @@ class GraspController:
             else:
                 self._start_blind_regrasp(interrupted_group, now)
             return
+        if self.continuous_rotation_phase == "blind_surface_estimate":
+            if self._blind_motion_ready(now, range(1, 6), self.cfg.blind_rotation_grasp_settle_sec):
+                if self._surface_slope_stable(now):
+                    if self.blind_direction_change_pending:
+                        self._apply_blind_direction_change()
+                    self._release_blind_middle(now)
+            else:
+                self.surface_feedback_samples.clear()
+            return
         if self.continuous_rotation_phase == "blind_grasp_settle":
             if self._blind_motion_ready(
                 now,
@@ -1014,7 +1170,7 @@ class GraspController:
                 if self.blind_initial_grasp_q is None:
                     self.blind_initial_grasp_q = self.hand_q.copy()
                 self._capture_blind_pinky_center()
-                if self.surface_feedback_slope is not None:
+                if self.pose_type != 6 and self.surface_feedback_slope is not None:
                     self.surface_feedback_final_valid = True
                 if self.blind_direction_change_pending:
                     self._apply_blind_direction_change()
@@ -1097,7 +1253,9 @@ class GraspController:
             if self._blind_motion_ready(now, (3, 5), regrasp_sec,
                                         self.cfg.blind_pre_estimate_speed_drop_ratio
                                         if not self.blind_direction_change_pending else None):
-                if self._surface_slope_stable(now):
+                if self.pose_type == 6:
+                    self._advance_blind_rotation(3, now)
+                elif self._surface_slope_stable(now):
                     self._advance_blind_rotation(3, now, capture=False)
             else:
                 self.surface_feedback_samples.clear()
@@ -1311,6 +1469,9 @@ class GraspController:
             raise ValueError("relative rotation angle must be finite and non-zero")
         if not np.isfinite(now):
             raise ValueError("now must be finite")
+        if self.relative_rotation_phase == "rotation_braking":
+            self._log("[RELATIVE_ROTATION] ignored: controlled braking is still active")
+            return False
         if self.continuous_rotation_active and not internal:
             self._log(
                 "[RELATIVE_ROTATION] ignored: continuous rotation is active"
@@ -1381,12 +1542,20 @@ class GraspController:
                 raise ValueError("ellipse rotation exceeds the configured angle limit")
             finger_ids = sorted(start_fingertips)
             points = np.array([start_fingertips[i] for i in finger_ids])
-            section = (fit_ellipse_section(points) if len(points) == 5 else
-                       grasp_rotation_frame(points, self.last_regular_policy_result.cg, axis))
+            if self.pose_type == 6:
+                # Use the same geometric grasp centroid, without an ellipse/contact-shape assumption.
+                if len(points) == 5:
+                    self._capture_grasp_position_reference(self.last_regular_policy_result.cg, now)
+                center = (self.grasp_position_reference if len(points) == 5
+                          else self.last_regular_policy_result.cg)
+                section = grasp_rotation_frame(points, center, axis)
+            else:
+                section = (fit_ellipse_section(points) if len(points) == 5 else
+                           grasp_rotation_frame(points, self.last_regular_policy_result.cg, axis))
             if section is None:
                 self._log("[ELLIPSE_ROTATION] rejected: invalid rotation center/plane")
                 return False
-            if estimate_thumb_pair_rotation(points, points, section, finger_ids) is None:
+            if not (self.pose_type == 6 and len(points) == 5) and estimate_thumb_pair_rotation(points, points, section, finger_ids) is None:
                 self._log("[ELLIPSE_ROTATION] rejected: zero thumb-pair UV vector")
                 return False
             axis = section.normal
@@ -1399,7 +1568,7 @@ class GraspController:
         if section is not None:
             self.rotation_ellipse = section
             self.rotation_ellipse_updated_at = now
-            if self.ellipse_fit_executor is None:
+            if self.ellipse_fit_executor is None and not (self.pose_type == 6 and len(start_fingertips) == 5):
                 self.ellipse_fit_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rotation-angle")
             self.relative_rotation_pivot = section.center.copy()
         self.relative_rotation_start_fingertips = start_fingertips
@@ -1410,6 +1579,15 @@ class GraspController:
         self.relative_rotation_axis = axis
         self.relative_rotation_last_wrapped_angle = 0.0
         self.relative_rotation_reference_progress = 0.0
+        self.rotation_startup_travel_rad = 0.0
+        self.rotation_startup_motion_since = None
+        self.rotation_startup_fade_started_at = None
+        self.rotation_pointcloud_valid = False
+        self.rotation_pair_angle_valid = False
+        self.rotation_pair_angle_rad = 0.0
+        self.rotation_fit_rms_m = 0.0
+        self.rotation_fit_drive_scale = 0.0
+        self.rotation_velocity_updated_at = now
         self.relative_rotation_phase = "rotating"
         self.relative_rotation_started_at = now
         self._log(
@@ -1495,6 +1673,8 @@ class GraspController:
         }
 
         self.cancel_relative_rotation()
+        if self.pose_type == 6:
+            self.reset_grasp_position_reference()
         self.relative_translation_start_centroid = start.copy()
         self.relative_translation_delta = delta_hand.copy()
         self.relative_translation_target_centroid = start + delta_hand
@@ -1601,13 +1781,69 @@ class GraspController:
             raise ValueError("no usable contact radius for angle estimation")
         return float(np.arctan2(weighted_sine, weighted_cosine))
 
-    def _update_ellipse_rotation_observation(self, tip_positions, now):
+    def _update_5f_rotation_observation(self, tip_positions, now, qdot):
+        period = float(self.cfg.pose2_rotation_angle_period_sec)
+        filter_sec = float(self.cfg.pose2_rotation_velocity_filter_sec)
+        good = float(self.cfg.pose2_rotation_fit_good_rms_m)
+        bad = float(self.cfg.pose2_rotation_fit_bad_rms_m)
+        if (not np.all(np.isfinite([period, filter_sec, good, bad]))
+                or period <= 0 or filter_sec <= 0 or good < 0 or bad <= good):
+            return None
+        ids = sorted(self.relative_rotation_start_fingertips)
+        current = np.array([tip_positions[i] for i in ids])
+        qdot = np.asarray(self.hand_qdot if qdot is None else qdot, dtype=float)
+        if qdot.shape != (JOINT_COUNT,) or not np.all(np.isfinite(qdot)):
+            return None
+        velocities = np.array([tip_jacobian(self.hand_q, i, eps=self.cfg.jacobian_eps)
+                               @ qdot[np.asarray(FINGER_JOINT_INDEX[i], dtype=int)] for i in ids])
+        omega = planar_cloud_angular_velocity(current, velocities, self.rotation_ellipse)
+        dt = (self.cfg.dt if self.rotation_velocity_updated_at is None
+              else now-self.rotation_velocity_updated_at)
+        if omega is None or not np.isfinite(dt) or dt < 0:
+            return None
+        self.rotation_raw_angular_velocity = omega
+        self.rotation_fk_velocities = velocities
+        if dt > 0:
+            alpha = -np.expm1(-dt/filter_sec)
+            self.relative_rotation_angular_velocity += alpha*(omega-self.relative_rotation_angular_velocity)
+        self.rotation_velocity_updated_at = now
+        sample_dt = now-self.rotation_ellipse_updated_at
+        if sample_dt < 0:
+            return None
+        if self.rotation_pointcloud_valid and sample_dt+1e-9 < period:
+            return False
+        start = np.array([self.relative_rotation_start_fingertips[i] for i in ids])
+        estimate = estimate_planar_cloud_rotation(start, current, self.rotation_ellipse)
+        if estimate is None:
+            return None
+        wrapped, rms = estimate
+        step = self._wrap_angle(wrapped-self.relative_rotation_last_wrapped_angle)
+        if abs(step) > np.deg2rad(30):
+            return None
+        self.relative_rotation_current_rad += step
+        self.relative_rotation_last_wrapped_angle = wrapped
+        self.rotation_pointcloud_valid = True
+        self.rotation_fit_rms_m = rms
+        self.rotation_fit_drive_scale = float(np.clip((bad-rms)/(bad-good), 0., 1.))
+        pair = estimate_thumb_pair_rotation(start, current, self.rotation_ellipse, ids)
+        self.rotation_pair_angle_valid = pair is not None and np.isfinite(pair)
+        self.rotation_pair_angle_rad = float(pair) if self.rotation_pair_angle_valid else 0.
+        # Position control is independent of the angle fit and its RMS gate.
+        self.rotation_center_error = self.grasp_position_error.copy()
+        self.rotation_center_velocity = self.grasp_position_velocity.copy()
+        self.rotation_ellipse_updated_at = now
+        self.relative_rotation_error_rad = self.relative_rotation_target_rad-self.relative_rotation_current_rad
+        return True
+
+    def _update_ellipse_rotation_observation(self, tip_positions, now, qdot=None):
         """Update angle only: True=new sample, False=waiting, None=invalid."""
         period = float(self.cfg.ellipse_rotation_fit_period_sec)
         if (set(tip_positions) != set(self.relative_rotation_start_fingertips)
                 or any(np.shape(p) != (3,) or not np.all(np.isfinite(p)) for p in tip_positions.values())
                 or not np.all(np.isfinite([now, period])) or period <= 0):
             return None
+        if self.pose_type == 6 and len(self.relative_rotation_start_fingertips) == 5:
+            return self._update_5f_rotation_observation(tip_positions, now, qdot)
         updated = False
         if self.ellipse_fit_future is not None and self.ellipse_fit_future.done():
             try:
@@ -1659,7 +1895,14 @@ class GraspController:
             )
         return updated
 
-    def _calc_ellipse_rotation_forces(self, tip_positions, now):
+    def _start_rotation_braking(self, reason, now):
+        self.relative_rotation_phase = "rotation_braking"
+        self.rotation_brake_started_at = now
+        self.rotation_brake_stable_since = None
+        self.rotation_brake_reason = reason
+        self.rotation_brake_hold_force = self.rotation_last_hold_force.copy()
+
+    def _calc_ellipse_rotation_forces(self, tip_positions, now, qdot=None):
         forces = self._zero_translation_forces(tip_positions)
         self.rotation_center_hold_forces = self._zero_translation_forces(tip_positions)
         self.relative_rotation_command_moment = 0.0
@@ -1676,6 +1919,7 @@ class GraspController:
         center_limit = float(self.cfg.ellipse_rotation_center_force_limit)
         center_error_limit = float(self.cfg.relative_rotation_position_error_limit_m)
         elapsed = float(now) - self.relative_rotation_started_at
+        cloud_mode = self.pose_type == 6 and len(self.relative_rotation_start_fingertips) == 5
         if (set(tip_positions) != set(self.relative_rotation_start_fingertips)
                 or any(np.shape(p) != (3,) or not np.all(np.isfinite(p)) for p in tip_positions.values())
                 or not np.all(np.isfinite([now, gain, damping, self.relative_rotation_angular_velocity,
@@ -1686,10 +1930,10 @@ class GraspController:
                 or damping < 0 or ramp < 0 or elapsed < 0):
             self.relative_rotation_phase = "rotation_error"
             return forces
-        if elapsed >= timeout:
+        if elapsed >= timeout and not cloud_mode:
             self.relative_rotation_phase = "rotation_timeout"
             return forces
-        updated = self._update_ellipse_rotation_observation(tip_positions, now)
+        updated = self._update_ellipse_rotation_observation(tip_positions, now, qdot)
         if updated is None:
             self.relative_rotation_phase = "rotation_error"
             return forces
@@ -1701,12 +1945,100 @@ class GraspController:
         progress = 1.0 if ramp == 0 else float(np.clip(elapsed / ramp, 0, 1))
         progress = progress * progress * (3 - 2 * progress)
         self.relative_rotation_reference_progress = progress
-        if abs(self.relative_rotation_error_rad) <= tolerance:
+        braking = False
+        hold_fade = damping_fade = 1.
+        if cloud_mode:
+            hold_sec = float(self.cfg.pose2_rotation_hold_fade_sec)
+            stop_speed = np.deg2rad(float(self.cfg.pose2_rotation_stop_speed_deg_s))
+            stable_sec = float(self.cfg.pose2_rotation_stop_stable_sec)
+            brake_timeout = float(self.cfg.pose2_rotation_brake_timeout_sec)
+            if (not np.all(np.isfinite([hold_sec, stop_speed, stable_sec, brake_timeout]))
+                    or min(hold_sec, stop_speed, stable_sec) <= 0 or brake_timeout <= hold_sec):
+                self.relative_rotation_phase = "rotation_error"
+                return forces
+            direction = float(np.sign(self.relative_rotation_target_rad))
+            remaining = direction*self.relative_rotation_error_rad
+            horizon = self.cfg.pose2_rotation_angle_period_sec+self.cfg.pose2_rotation_velocity_filter_sec
+            closing_speed = max(0., direction*self.relative_rotation_angular_velocity)
+            crossed = remaining <= 0.
+            near = abs(self.relative_rotation_error_rad) <= tolerance and self.rotation_fit_drive_scale >= 1.
+            anticipated = (direction*self.relative_rotation_current_rad > tolerance
+                           and 0. < remaining <= closing_speed*horizon)
+            if self.relative_rotation_phase != "rotation_braking":
+                if elapsed >= timeout:
+                    self._start_rotation_braking("rotation_timeout", now)
+                elif self.rotation_fit_drive_scale <= 0.:
+                    self._start_rotation_braking("rotation_fit_stopped", now)
+                elif near or crossed or anticipated:
+                    self._start_rotation_braking("rotation_reached", now)
+            braking = self.relative_rotation_phase == "rotation_braking"
+            if braking:
+                brake_elapsed = now-self.rotation_brake_started_at
+                stopped = max(abs(self.relative_rotation_angular_velocity), abs(self.rotation_raw_angular_velocity)) <= stop_speed
+                if stopped:
+                    if self.rotation_brake_stable_since is None:
+                        self.rotation_brake_stable_since = now
+                else:
+                    self.rotation_brake_stable_since = None
+                settled = (self.rotation_brake_stable_since is not None
+                           and now-self.rotation_brake_stable_since >= stable_sec)
+                if (brake_elapsed >= hold_sec and settled) or brake_elapsed >= brake_timeout:
+                    reason = self.rotation_brake_reason if settled else "rotation_brake_timeout"
+                    if reason == "rotation_reached" and abs(self.relative_rotation_error_rad) > tolerance:
+                        reason = "rotation_stopped"
+                    self.relative_rotation_phase = reason
+                    self.rotation_last_hold_force[:] = 0.
+                    return forces
+                hold_fade = 1.-float(np.clip(brake_elapsed/hold_sec, 0., 1.))
+                hold_fade = hold_fade*hold_fade*(3.-2.*hold_fade)
+                # Bound the brake window and fade its last 20%, including timeout stops.
+                damping_fade = float(np.clip((brake_timeout-brake_elapsed)/(.2*brake_timeout), 0., 1.))
+        if not cloud_mode and abs(self.relative_rotation_error_rad) <= tolerance:
             self.relative_rotation_phase = "rotation_reached"
             return forces
-        self.relative_rotation_phase = "rotating"
+        if not braking:
+            self.relative_rotation_phase = "rotating"
         error = progress * self.relative_rotation_target_rad - self.relative_rotation_current_rad
+        control_error = 0. if braking else error
+        if self.pose_type == 6 and not braking:
+            minimum = np.deg2rad(float(self.cfg.pose2_rotation_startup_min_deg))
+            reference = np.deg2rad(float(self.cfg.pose2_rotation_startup_reference_deg))
+            fade_travel = np.deg2rad(float(self.cfg.pose2_rotation_startup_fade_deg))
+            if (not np.all(np.isfinite([minimum, reference, fade_travel]))
+                    or minimum <= 0 or reference < 0 or fade_travel <= 0):
+                self.relative_rotation_phase = "rotation_error"
+                return forces
+            direction = float(np.sign(self.relative_rotation_target_rad))
+            self.rotation_startup_travel_rad = max(
+                self.rotation_startup_travel_rad, direction*self.relative_rotation_current_rad)
+            if minimum-1e-12 <= abs(self.relative_rotation_target_rad) < reference:
+                # Never re-arm after motion: boosting again near the target would encourage chatter.
+                fade = max(0., 1.-self.rotation_startup_travel_rad/fade_travel)
+                if cloud_mode:
+                    speed = np.deg2rad(float(self.cfg.pose2_rotation_startup_speed_deg_s))
+                    detect_sec = float(self.cfg.pose2_rotation_startup_detect_sec)
+                    fade_sec = float(self.cfg.pose2_rotation_startup_fade_sec)
+                    if not np.all(np.isfinite([speed, detect_sec, fade_sec])) or min(speed, detect_sec, fade_sec) <= 0:
+                        self.relative_rotation_phase = "rotation_error"
+                        return forces
+                    if self.rotation_startup_fade_started_at is None:
+                        moving = (direction*self.rotation_raw_angular_velocity >= speed
+                                  and direction*self.relative_rotation_angular_velocity >= speed)
+                        if moving:
+                            if self.rotation_startup_motion_since is None:
+                                self.rotation_startup_motion_since = now
+                            if now-self.rotation_startup_motion_since+1e-9 >= detect_sec:
+                                self.rotation_startup_fade_started_at = now
+                                self._log("[ROTATION_STARTUP] forward FK motion detected; fading assistance")
+                        else:
+                            self.rotation_startup_motion_since = None
+                    if self.rotation_startup_fade_started_at is not None:
+                        t = float(np.clip((now-self.rotation_startup_fade_started_at)/fade_sec, 0., 1.))
+                        fade = min(fade, 1.-t*t*(3.-2.*t))
+                if direction*error > 0:
+                    control_error += direction*progress*(reference-abs(self.relative_rotation_target_rad))*fade
         axis, center = self.relative_rotation_axis, self.relative_rotation_pivot
+        drive_moment = damping_moment = 0.
         for finger, position in tip_positions.items():
             radius = np.asarray(position) - center
             tangent = np.cross(axis, radius)
@@ -1714,9 +2046,15 @@ class GraspController:
             if tangent_length <= 1e-6:
                 self.relative_rotation_phase = "rotation_error"
                 return self._zero_translation_forces(tip_positions)
+            lever_arm = tangent_length if self.pose_type == 6 else float(np.linalg.norm(radius))
+            if cloud_mode:
+                leverage = tangent_length/max(lever_arm, radius_min)
+                drive_moment += gain*control_error*leverage
+                damping_moment -= damping*self.relative_rotation_angular_velocity*leverage
+                continue
             magnitude = (
-                (gain * error - damping * self.relative_rotation_angular_velocity)
-                / max(float(np.linalg.norm(radius)), radius_min)
+                (gain * control_error - damping * self.relative_rotation_angular_velocity)
+                / max(lever_arm, radius_min)
             )
             forces[finger] = magnitude * tangent / tangent_length
         moment = sum(
@@ -1726,20 +2064,101 @@ class GraspController:
         hold_force = -center_kp * self.rotation_center_error - center_kd * self.rotation_center_velocity
         hold_force *= min(1., center_limit / max(np.linalg.norm(hold_force), 1e-12))
         ids = sorted(tip_positions)
-        allocation = allocate_rotation_wrench(
-            [tip_positions[i] for i in ids], center, axis, moment, hold_force, limit)
+        if cloud_mode:
+            drive_moment *= self.rotation_fit_drive_scale
+            damping_moment *= damping_fade
+            # The persistent centroid loop is allocated separately after rotation.
+            hold_force = np.zeros(3)
+            allocation = allocate_damped_rotation_wrench(
+                [tip_positions[i] for i in ids], self.rotation_fk_velocities, center, axis,
+                drive_moment, damping_moment, hold_force, limit)
+        else:
+            allocation = allocate_rotation_wrench(
+                [tip_positions[i] for i in ids], center, axis, moment, hold_force, limit)
         if allocation is None:
             self.relative_rotation_phase = "rotation_error"
             return self._zero_translation_forces(tip_positions)
         rotation, hold = allocation
         forces = {finger: rotation[j] for j, finger in enumerate(ids)}
         self.rotation_center_hold_forces = {finger: hold[j] for j, finger in enumerate(ids)}
+        if cloud_mode:
+            self.rotation_last_hold_force = hold.sum(axis=0)
         self.relative_rotation_command_moment = sum(
             float(np.dot(np.cross(np.asarray(tip_positions[i]) - center, force + self.rotation_center_hold_forces[i]), axis))
             for i, force in forces.items())
         return forces
 
-    def _calc_relative_rotation_forces(
+    def _calc_relative_rotation_forces(self, tip_positions, now, qdot=None, *, base_forces=None):
+        eligible = (self.pose_type == 6 and self.state == "GROPED_GRASP"
+                    and set(self.use_fingers) == {1, 2, 3, 4, 5}
+                    and not self.continuous_rotation_active
+                    and self.relative_translation_phase == "idle"
+                    and self.regular_force_balance_error_started_at is None)
+        self.grasp_position_hold_active = False
+        self.grasp_position_rotation_scale = 1.
+        if not eligible:
+            self.grasp_position_force[:] = 0.
+            self.grasp_position_updated_at = None
+            self.grasp_position_last_centroid = None
+            self.grasp_position_velocity[:] = 0.
+            self.grasp_position_stable_since = None
+            if not self.grasp_position_fault:
+                self.grasp_position_status = "PAUSED" if self.grasp_position_reference is not None else "WAIT_REFERENCE"
+            return self._calc_relative_rotation_forces_base(tip_positions, now, qdot)
+        valid = self._update_grasp_position_hold(tip_positions, now)
+        rotation = self._calc_relative_rotation_forces_base(tip_positions, now, qdot)
+        if self.grasp_position_fault or self.relative_rotation_phase in {"rotation_error", "force_balance_error"}:
+            self.rotation_center_hold_forces = self._zero_translation_forces(tip_positions)
+            self.grasp_position_force[:] = 0.
+            self.relative_rotation_command_moment = 0.
+            if self.grasp_position_fault:
+                self.relative_rotation_phase = "rotation_error"
+            else:
+                self.grasp_position_status = "PAUSED_ROTATION_ERROR"
+            return self._zero_translation_forces(tip_positions)
+        if not valid:
+            return rotation
+        ids = sorted(tip_positions)
+        points = np.array([tip_positions[i] for i in ids])
+        allocation = allocate_rotation_wrench(points, self.grasp_position_reference, [1., 0., 0.],
+                                             0., self.grasp_position_force, self.cfg.relative_rotation_force_limit)
+        if allocation is None:
+            self.grasp_position_status = "INVALID_ALLOCATION"
+            self.grasp_position_fault = True
+            self.grasp_position_force[:] = 0.
+            self.relative_rotation_phase = "rotation_error"
+            self.relative_rotation_command_moment = 0.
+            self.rotation_center_hold_forces = self._zero_translation_forces(tip_positions)
+            return self._zero_translation_forces(tip_positions)
+        jacobians, limits = [], np.full((5, 4), self.cfg.groped_tau_limit)
+        for j, finger in enumerate(ids):
+            indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
+            jacobians.append(tip_jacobian(self.hand_q, finger, eps=self.cfg.jacobian_eps)*GRASP_TAU_SIGN[indices])
+            for column, index in enumerate(indices):
+                if int(index) in BASE_JOINT_TAU_LIMIT:
+                    limits[j, column] = min(limits[j, column], BASE_JOINT_TAU_LIMIT[int(index)])
+        base = np.array([(base_forces or {}).get(i, np.zeros(3)) for i in ids])
+        prioritized = prioritize_hold_forces(base, allocation[1], np.array([rotation[i] for i in ids]),
+                                            jacobians, limits, self.cfg.relative_rotation_force_limit)
+        if prioritized is None:
+            self.grasp_position_status = "INVALID_ALLOCATION"
+            self.grasp_position_fault = True
+            self.grasp_position_force[:] = 0.
+            self.relative_rotation_phase = "rotation_error"
+            self.relative_rotation_command_moment = 0.
+            self.rotation_center_hold_forces = self._zero_translation_forces(tip_positions)
+            return self._zero_translation_forces(tip_positions)
+        spin, hold, rotation_scale, hold_scale = prioritized
+        self.grasp_position_rotation_scale = rotation_scale
+        self.grasp_position_hold_active = True
+        self.grasp_position_force = hold.sum(axis=0)
+        self.grasp_position_status = "ACTIVE" if hold_scale >= 1.-1e-9 else "LIMITED"
+        self.rotation_center_hold_forces = {i:hold[j] for j,i in enumerate(ids)}
+        self.relative_rotation_command_moment = float(np.sum(
+            np.cross(points-self.grasp_position_reference, spin) @ self.relative_rotation_axis))
+        return {i:spin[j] for j,i in enumerate(ids)}
+
+    def _calc_relative_rotation_forces_base(
         self,
         tip_positions: Dict[int, np.ndarray],
         now: float,
@@ -1751,13 +2170,13 @@ class GraspController:
         self.rotation_center_hold_forces = self._zero_translation_forces(tip_positions)
         self.relative_rotation_command_moment = 0.0
         if self.rotation_ellipse is not None:
-            if self.relative_rotation_phase == "rotating":
-                return self._calc_ellipse_rotation_forces(tip_positions, now)
+            if self.relative_rotation_phase in {"rotating", "rotation_braking"}:
+                return self._calc_ellipse_rotation_forces(tip_positions, now, qdot)
             window = float(self.cfg.ellipse_rotation_observation_sec)
             elapsed = float(now) - self.relative_rotation_started_at
-            if (self.relative_rotation_phase in {"rotation_reached", "rotation_stopped", "rotation_timeout", "rotation_error"}
+            if (self.relative_rotation_phase in {"rotation_reached", "rotation_stopped", "rotation_timeout", "rotation_error", "rotation_fit_stopped", "rotation_brake_timeout"}
                     and np.isfinite(window) and 0 <= elapsed < window):
-                self._update_ellipse_rotation_observation(tip_positions, now)
+                self._update_ellipse_rotation_observation(tip_positions, now, qdot)
             elif self.ellipse_fit_future is not None:
                 self.ellipse_fit_future.cancel()
                 self.ellipse_fit_future = None
@@ -3381,6 +3800,7 @@ class GraspController:
             valid = ", ".join(map(str, self.pose_type_targets))
             raise ValueError(f"pose_type must be one of: {valid}")
         self.cancel_continuous_rotation()
+        self.reset_grasp_position_reference()
         self.blind_initial_grasp_q = None
         self.blind_reverse_base_q = None
         self.joint_rotation_test_active = False
@@ -3400,6 +3820,8 @@ class GraspController:
             )
 
         self.joint_rotation_test_active = False
+        if requested_count in (-1, 0, 6, 7):
+            self.reset_grasp_position_reference()
         if not internal:
             self.cancel_continuous_rotation()
             self.blind_initial_grasp_q = None
@@ -3707,12 +4129,14 @@ class GraspController:
                         fingertip_positions,
                         now,
                         qdot,
+                        base_forces=base_total_forces,
                     )
                 )
                 rotation_forces.update(generic_rotation_forces)
                 center_hold_forces.update(self.rotation_center_hold_forces)
-                if self.relative_rotation_phase in {
+                if self.grasp_position_hold_active or self.relative_rotation_phase in {
                     "rotating",
+                    "rotation_braking",
                     "rotation_reached",
                 }:
                     total_forces = _copy_finger_vectors(base_total_forces)
@@ -3722,8 +4146,12 @@ class GraspController:
                         self.hand_q,
                         total_forces,
                     )
-                    if self.rotation_ellipse is not None:
-                        relative_rotation_control_mode = "ellipse_balanced_wrench_center_hold"
+                    if self.grasp_position_hold_active and self.relative_rotation_phase not in {"rotating", "rotation_braking"}:
+                        relative_rotation_control_mode = "grasp_centroid_hold"
+                    elif self.rotation_ellipse is not None:
+                        relative_rotation_control_mode = ("pointcloud_balanced_wrench_center_hold"
+                                                          if self.pose_type == 6 and self.rotation_pointcloud_valid
+                                                          else "ellipse_balanced_wrench_center_hold")
                     elif self.relative_rotation_phase == "rotating":
                         relative_rotation_control_mode = (
                             "cartesian_thumb_pivot_jacobian_transpose"
