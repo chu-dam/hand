@@ -150,6 +150,7 @@ class RuntimeConfig:
     # 2F..5F thumb-pair UV angle feedback; prefer middle, fall back to index.
     ellipse_rotation_kp: float = 0.4
     ellipse_rotation_kd: float = 0.05
+    pose2_rotation_alpha_gain_slope: float = 0.5  # extra P only above reference ALPHA
     # Pose 6: startup assistance fades on detected forward motion, with a travel cap.
     pose2_rotation_startup_min_deg: float = 5.0
     pose2_rotation_startup_reference_deg: float = 15.0  # 0 disables assistance
@@ -164,6 +165,12 @@ class RuntimeConfig:
     pose2_rotation_angle_period_sec: float = 0.01
     pose2_rotation_hold_fade_sec: float = 0.15
     pose2_position_reference_settle_sec: float = 0.2
+    pose2_yz_joint_kp: float = 1.2  # Nm/rad, independent of ordinary pose PD
+    pose2_yz_joint_kd: float = 0.05  # Nm s/rad, YZ hold only
+    pose2_yz_offset_limit_m: float = 0.008  # current PD error cap; not accumulated
+    pose2_yz_ik_damping: float = 0.003  # m/rad
+    pose2_yz_joint_tau_limit: float = 0.14  # added Nm per joint
+    pose2_yz_joint_step_limit_deg: float = 10.0
     pose2_rotation_stop_speed_deg_s: float = 2.0
     pose2_rotation_stop_stable_sec: float = 0.05
     pose2_rotation_brake_timeout_sec: float = 0.5
@@ -172,7 +179,7 @@ class RuntimeConfig:
     ellipse_rotation_observation_sec: float = 1.5
     ellipse_rotation_center_kp: float = 180.0  # N/m, FK centroid position reference
     ellipse_rotation_center_kd: float = 2.0  # N s/m
-    ellipse_rotation_center_force_limit: float = 2.0  # net N
+    ellipse_rotation_center_force_limit: float = 8.4  # net N
 
 
     rotation_palm_normal_x: float = -1.0

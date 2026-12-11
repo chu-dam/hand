@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { YzTorqueDiagnostics } from "./YzTorqueDiagnostics";
+import type { YzHoldDiagnostics } from "../ros/yzDiagnostics";
 
 import { rotateVectorToWorld } from "../ros/frames";
 import { pcaSectionFromDebug } from "../ros/pcaGeometry";
@@ -119,6 +121,8 @@ interface ControlPanelProps {
   connected: boolean;
   ready: boolean;
   debug: GraspDebugMessage | null;
+  yzDiagnostics?: YzHoldDiagnostics | null;
+  nowMs?: number;
   onGrasp: (value: number) => boolean;
   onPose: (value: number) => boolean;
   onAlpha: (value: number) => boolean;
@@ -137,6 +141,8 @@ export function ControlPanel({
   connected,
   ready,
   debug,
+  yzDiagnostics,
+  nowMs,
   onGrasp,
   onPose,
   onAlpha,
@@ -611,15 +617,22 @@ export function ControlPanel({
             </div>}
             {debug?.pose_type === 6 && <div className="grasp-position-hold">
               <strong>Grasp centroid hold · {debug.grasp_position_status ?? "WAIT_REFERENCE"}</strong>
+              <small>YZ position PD · X via regrasp</small>
               {debug.grasp_position_reference_valid && debug.grasp_position_reference && <>
                 <small>Ref XYZ: {[debug.grasp_position_reference.x, debug.grasp_position_reference.y, debug.grasp_position_reference.z].map(v => (v*1000).toFixed(2)).join(" / ")} mm</small>
                 <div className="rotation-debug-grid">
                   {(["x", "y", "z"] as const).map(axis => <div key={axis}><span>Δ{axis.toUpperCase()}</span>
                     <strong>{((debug.grasp_position_error?.[axis] ?? 0)*1000).toFixed(2)} mm</strong></div>)}
                   <div><span>Hold command</span><strong>{Math.hypot(debug.grasp_position_force?.x ?? 0, debug.grasp_position_force?.y ?? 0, debug.grasp_position_force?.z ?? 0).toFixed(3)} N</strong></div>
+                  <div><span>Rotation budget min</span><strong>{((debug.grasp_position_rotation_scale ?? 1)*100).toFixed(0)}%</strong></div>
                 </div>
-                <small>Rotation budget: {((debug.grasp_position_rotation_scale ?? 1)*100).toFixed(0)}% · {debug.grasp_position_hold_active ? "Hold active" : "Hold paused"}</small>
+                <small>Hold command XYZ: {(["x", "y", "z"] as const).map(axis => {
+                  const value = debug.grasp_position_force?.[axis] ?? 0;
+                  return `${value >= 0 ? "+" : ""}${value.toFixed(3)}`;
+                }).join(" / ")} N · hand local</small>
+                <small>{debug.grasp_position_hold_active ? "Hold active" : "Hold paused"} · Minimum during rotation after grasp + YZ correction</small>
               </>}
+              <YzTorqueDiagnostics data={yzDiagnostics} nowMs={nowMs} />
             </div>}
             <div className="rotation-action-row">
               <p className="rotation-stage-note">

@@ -186,7 +186,7 @@ worker snapshot and timestamp, at the existing angle-sampling rate.
 The corrective net force is `-Kcenter * displacement - Dcenter * velocity`;
 velocity uses `relative_rotation_velocity_alpha` filtering. Defaults are
 `ellipse_rotation_center_kp=180 N/m`, `ellipse_rotation_center_kd=2 N s/m`, and
-`ellipse_rotation_center_force_limit=2 N` (net force). Its allocated contact
+`ellipse_rotation_center_force_limit=8.4 N` (net force). Its allocated contact
 forces have zero moment about the frozen pivot when geometry permits.
 Two contacts cannot independently control all torque axes; in that case the
 allocation preserves net force and the commanded-axis moment, while off-axis
@@ -494,31 +494,155 @@ Its threshold/detection/fade times use `pose2_rotation_startup_speed_deg_s`,
 Stationary maximum assistance and all controlled-braking limits are retained.
 
 
-### Persistent FK grasp-centroid hold (pose-6 manual 5F)
+### Persistent YZ position PD (pose-6 manual 5F)
 
-The initial polygon centroid of corrected FK endpoints becomes a persistent
-hand-frame position reference after 200 ms of low joint speed. Starting manual
-rotation earlier captures the current valid grasp centroid. This is a grasp
-geometry reference, not an estimate of the physical object center of mass.
-Position is updated every 10 ms independently of rotation-angle fit confidence.
-The net correction is `-180*position_error - 2*filtered_centroid_velocity` in N
-(meters/seconds), capped at 2 N. Velocity uses the existing 20 ms filter.
+Initial corrected-FK polygon centroid is captured after 200 ms of low joint
+speed, or when a valid manual Rotate starts earlier. It remains the hand-local
+reference across Rotate commands. This is grasp geometry, not measured object COM.
+The reference survives partial regrasp; correction pauses until 5F resumes.
+New pose/release/Teaching/intentional translation clears the reference.
+Continuous joint-PD rotation retains its existing behavior and pauses this loop.
 
-Ordinary grasp is preserved first; centroid hold receives available added force
-and joint torque next, and rotation receives the remaining budget. Common
-scaling preserves each allocated wrench. If baseline grasp already exceeds its
-joint torque budget, additional hold and rotation are zero. Gravity/friction
-compensation and final actuator clipping remain outside this allocation budget.
+Only current YZ position error and its filtered velocity are used. There is no
+integrated target, no 2 mm/s velocity ramp and no anti-windup state:
 
-Position hold continues after ordinary angular completion, braking and the
-angle-observation window. The reference survives subsequent Rotate commands
-and partial-finger regrasp, where holding pauses. Continuous joint-PD rotation
-also pauses it. Selecting a pose, releasing/changing to a nonregular grasp,
-entering Teaching, or starting an intentional pose-6 translation clears the
-reference. Drift beyond 25 mm or invalid geometry/configuration latches an
-error and removes added manipulation; it does not silently move the reference.
+```
+e = current_FK_centroid - reference_centroid
+r_YZ = limit_norm(-e_YZ, 0.008 m)
+v_YZ = -filtered_centroid_velocity_YZ
+J_YZ = fingertip_Jacobian[1:3, :]
+J_dagger = J_YZ.T @ inverse(J_YZ @ J_YZ.T + 0.003**2 * I)
+delta_q = J_dagger @ r_YZ
+delta_qdot = J_dagger @ v_YZ
+tau_YZ = 1.2 * delta_q + 0.05 * delta_qdot
+```
 
-The Rotation panel reports reference XYZ, centroid displacement, allocated hold
-command, rotation budget and status. Rebuild interfaces/controller and restart
-both controller and rosbridge with the rebuilt workspace sourced, then refresh
-the UI. Real object translation is not directly observed by this FK-only loop.
+YZ gains are set independently by `pose2_yz_joint_kp` and `pose2_yz_joint_kd`.
+They target smaller FK-centroid error without integral action; sub-millimeter
+physical object-center accuracy is not guaranteed by this encoder-only estimate.
+
+The same error/velocity/Jacobian gives the same output on every cycle. When
+error and velocity are both zero, correction is zero immediately. The
+instantaneous correction is mapped through the existing equivalent-force/J.T
+pipeline and torque budgets; it does not introduce an actuator position controller.
+X is free, so allocated YZ correction forces are `[0,Fy,Fz]`. X height feedback
+remains in regrasp. No initial joint posture is locked against rotation.
+
+Current bounds: 8 mm instantaneous position correction
+(`pose2_yz_offset_limit_m`, legacy name; not a cumulative state), 10 degrees
+joint correction, 10 degrees/s mapped derivative error, 8.4 N net force and
+0.14 Nm added per joint. Ordinary grasp receives priority, then YZ correction,
+then rotation. Final compensation/actuator clipping remains active. More than
+25 mm YZ reference drift or invalid inputs stops added manipulation.
+The old `pose2_yz_velocity_gain` and `pose2_yz_speed_limit_m_s` parameters are
+removed. Legacy XYZ center-force gains do not set pose-6 manual 5F PD gains.
+
+Position error updates every 10 ms with the existing 20 ms velocity filter;
+force calculation runs in the 5 ms target loop. Correction continues after
+ordinary angular stopping, independently of rotation-fit RMS. Real object
+movement can differ because rolling/slip and fingertip geometry are unobserved.
+Physical performance is not yet verified.
+
+### YZ diagnostics and focused console log
+
+The panel reads `YZ position PD · X via regrasp`. `PD correction` shows the
+current (clipped) correction magnitude and signed Y/Z components. It is not
+an accumulated displacement. `LIMITED_POSITION_ERROR` / `CLAMPED` indicates the
+instantaneous 8 mm error clip. Other bounds are `LIMITED_NET_FORCE`,
+`LIMITED_JOINT_TORQUE`, `LIMITED_JOINT_RATE`, `LIMITED_IK_STEP` and
+`LIMITED_GRASP_BUDGET`. Force/joint limits take display priority.
+
+Rotation budget min is a large numeric card retaining the smallest forward-drive
+budget during the command, including after stop. It resets on a new command. During active rotation,
+a torque-bound reduction appends `ROT_LIMIT joint_f_j`; other reductions report
+FORCE or GRASP_BUDGET. The live allocation fraction remains in the console as `budget`, with the
+remembered value as `minBudget`. Stopped frames no longer misleadingly report
+100% merely because requested rotation is zero.
+Same-geometry model checks can show direction-dependent headroom because
+ordinary grip torque adds to rotation in one direction and subtracts in the other.
+
+Torque maxima include allocated YZ torque, its final-command delta after
+limits, final motor command and encoder speed, with joint names. `20 joint
+values` expands signed joint-aligned values. `Ring · joint_4_1` shows grasp
+J.T F, YZ increment, final command without/with YZ, IK delta-q and encoder speed.
+`Adds/Opposes grasp component` compares command signs; it does not determine
+contact pressing/release. The ring tip Y/Z contribution is a first-order FK
+calculation for that joint, not predicted object motion.
+
+`<debug_topic>/yz_hold_diagnostics` uses standard Float64MultiArray at 20 Hz:
+`[time_s,active,velocity_valid,JointState_callback_age_s, allocated[20],
+YZ_command_delta[20], final_command[20], filtered_qdot[20],
+PD_y_m,PD_z_m,PD_limit_m,0,0,PD_clamped,
+ring_grasp_tau,ring_dy_dq,ring_dz_dq,ring_delta_q]` (94 values).
+The two zero slots retain wire compatibility with removed velocity targets.
+The frontend accepts older 84/90-value packets with unavailable missing fields.
+Joint arrays use `joint_1_1` through `joint_5_4`, Nm and rad/s; ring derivatives
+use m/rad. Command delta removes only YZ hold, reapplies policy/final actuator
+limits, and keeps current rotation/compensation fixed. It is not measured torque.
+Missing velocity or callback age >=100 ms shows Unavailable; snapshots older
+than one second show STALE. Callback age is receipt age, not sensor latency.
+
+Old grasp/pinky/Teaching bulk console dumps are removed. One `[YZ]` line runs
+every `log_dt` (default 0.25 s) during pose-6 5F with a reference, reporting
+phase/status, YZ error, instantaneous PD correction, joint-aligned torques and
+speed, plus the focused ring comparison. Warnings/errors and zero-effort
+shutdown remain visible; ordinary controller events use ROS DEBUG.
+
+Rebuild/restart the controller and refresh the UI. This change reuses the
+standard diagnostic topic; no interface rebuild or rosbridge restart is needed.
+
+### Manual 5F ALPHA-dependent additional angular drive
+
+Pose-6 manual 5F preserves its original angular P at ALPHA <=3 and adds drive
+only for grip above that reference:
+
+`gain_scale = 1 + pose2_rotation_alpha_gain_slope * max(0, alpha1/reference_alpha - 1)`
+
+`relative_rotation_alpha1_reference=3.0` and
+`pose2_rotation_alpha_gain_slope=0.5` give 1x at ALPHA 3, 1.5x at 6 and
+1.6667x at 7. The relationship is continuous at the reference. The slope was
+reduced from 1.4375 after torque redistribution made rotation too strong;
+ALPHA 7 angular P is approximately 43% lower, while ALPHA 3 is unchanged. The old global
+`pose2_rotation_drive_gain_scale` parameter is removed. The legacy direct
+rotation exponent parameter remains unchanged on its separate path.
+
+This is a tuned load-dependent gain, not identified physical friction.
+Angular D uses the same ALPHA factor as P, preserving the reference P/D ratio:
+ALPHA 3 keeps D=0.05; ALPHA 7 uses D=0.08333. YZ PD, ordinary grasp,
+goal/timeout and force/torque caps are unchanged. The nominal 5F stationary 15-degree full-reference moment is
+0.524 Nm at ALPHA 3 and 0.873 Nm at ALPHA 7 before fit/force/torque limits,
+assuming all five leverages exceed the minimum radius. If Rotation budget is
+exhausted, gain cannot create headroom. Restart only the controller; physical
+performance and overshoot remain unverified.
+
+
+### Redistribute rotation when a joint restricts one direction
+
+Pose-6 manual 5F first tries the original balanced minimum-norm rotation field.
+Only when torque budgeting scales it down, a single weighted allocation is
+tried. Each finger weight comes from its available signed joint-torque fraction
+(squared, floored at 0.05), so all five contacts remain involved. Weighted
+centering/inertia preserve zero net rotation force and the requested axial
+moment. Ordinary grasp and YZ hold requests are untouched, and the same force/
+joint-torque bounds are reapplied. The candidate is accepted only if delivered
+axial moment improves. This is a bounded heuristic allocation, not an optimal
+contact planner; it never raises actuator limits.
+
+The fallback is disabled during braking and rejects a force field that would
+make angular D add energy under the observed FK velocities. Already-feasible
+commands retain their original forces, preserving the working direction.
+Status/log marks `ROT_REDISTRIBUTED F5` when finger 5's rotation contribution
+has been reduced (its grasp remains). The marker persists until the next
+rotation command. Model-only initial-pose checks at ALPHA 7 under the prior higher drive improved
+positive budget from about 21% to 97%, with pinky J1 below its 0.5 Nm bound; negative
+rotation stayed unchanged. Physical contact/rolling behavior is unverified.
+Restart controller and refresh UI; no ROS schema/rosbridge change is required.
+
+
+High-ALPHA angular damping now follows the same load gain as angular P, during
+both rotating and controlled braking. This follows a high-ALPHA FK overshoot /
+brake-timeout report; actual object overshoot was not visually confirmed.
+Initial zero-speed drive is unchanged, and ALPHA <=3 retains its original PD
+profile. P is still latched off during braking and the existing damping-power
+checks and brake timeout remain. No position integral is added. Physical
+performance and contact/rolling-estimator accuracy still need validation.

@@ -430,6 +430,13 @@ class GraspController:
         self.grasp_position_fault = False
         self.grasp_position_status = "WAIT_REFERENCE"
         self.grasp_position_rotation_scale = 1.
+        self.grasp_yz_offset = np.zeros(3)
+        self.grasp_yz_joint_delta = np.zeros(JOINT_COUNT)
+        self.grasp_yz_limit_reason = ""
+        self.grasp_yz_offset_limited = False
+        self.rotation_min_drive_budget = None
+        self.rotation_last_limit_reason = ""
+        self.rotation_redistributed_finger = None
 
     def _capture_grasp_position_reference(self, centroid, now):
         if self.grasp_position_reference is not None:
@@ -492,18 +499,68 @@ class GraspController:
             self.grasp_position_error = centroid-self.grasp_position_reference
             self.grasp_position_last_centroid = centroid.copy()
             self.grasp_position_updated_at = now
-        if np.linalg.norm(self.grasp_position_error) > parameters[5]:
+        if np.linalg.norm(self.grasp_position_error[1:]) > parameters[5]:
             self.grasp_position_status = "REFERENCE_LOST"
             self.grasp_position_fault = True
             return False
-        force = -parameters[2]*self.grasp_position_error-parameters[3]*self.grasp_position_velocity
-        force *= min(1., parameters[4]/max(np.linalg.norm(force), 1e-12))
-        self.grasp_position_force = force
         self.grasp_position_status = "ACTIVE"
         return True
 
+    def _yz_position_pd_hold(self, jacobians):
+        """PD from current YZ error/rate only; no accumulated target or velocity ramp."""
+        cfg = self.cfg
+        self.grasp_yz_offset_limited = False
+        self.grasp_yz_joint_delta[:] = 0.
+        parameters = [cfg.pose2_yz_offset_limit_m, cfg.pose2_yz_ik_damping,
+                      cfg.pose2_yz_joint_tau_limit, cfg.pose2_yz_joint_kp,
+                      cfg.pose2_yz_joint_kd, cfg.pose2_yz_joint_step_limit_deg,
+                      cfg.ellipse_rotation_center_force_limit]
+        if (not np.all(np.isfinite(parameters)) or min(parameters[:4]) <= 0
+                or parameters[4] < 0 or min(parameters[5:]) <= 0
+                or not np.all(np.isfinite(jacobians))):
+            return None
+        correction = -self.grasp_position_error.copy()
+        correction[0] = 0.
+        self.grasp_yz_offset_limited = np.linalg.norm(correction) > parameters[0]+1e-12
+        correction *= min(1., parameters[0]/max(np.linalg.norm(correction), 1e-12))
+        velocity_error = -self.grasp_position_velocity.copy()
+        velocity_error[0] = 0.
+        forces, deltas, rates = [], [], []
+        try:
+            for jacobian in jacobians:
+                yz_jacobian = jacobian[1:, :]
+                task = np.linalg.solve(yz_jacobian@yz_jacobian.T+parameters[1]**2*np.eye(2),
+                                       np.column_stack((correction[1:], velocity_error[1:])))
+                dq, dqdot = (yz_jacobian.T@task).T
+                deltas.append(dq)
+                rates.append(dqdot)
+                # J.T-equivalent joint PD; X motion remains free for regrasp.
+                yz_force = parameters[3]*task[:, 0]+parameters[4]*task[:, 1]
+                forces.append(np.array([0., yz_force[0], yz_force[1]]))
+        except np.linalg.LinAlgError:
+            return None
+        forces = np.asarray(forces)
+        torques = np.einsum("nij,ni->nj", jacobians, forces)
+        limits = {
+            "IK_STEP": np.deg2rad(parameters[5])/max(np.max(np.abs(deltas)), 1e-12),
+            "JOINT_RATE": np.deg2rad(10.)/max(np.max(np.abs(rates)), 1e-12),
+            "JOINT_TORQUE": parameters[2]/max(np.max(np.abs(torques)), 1e-12),
+            "NET_FORCE": parameters[6]/max(np.linalg.norm(forces.sum(axis=0)), 1e-12),
+        }
+        reason = min(limits, key=limits.get)
+        scale = min(1., limits[reason])
+        self.grasp_yz_limit_reason = reason if scale < 1.-1e-9 else ""
+        # Retained only for diagnostics; overwritten from current error every call.
+        self.grasp_yz_offset = correction
+        self.grasp_yz_joint_delta = np.asarray(deltas).reshape(JOINT_COUNT)*scale
+        return forces*scale, scale
+
     def cancel_relative_rotation(self) -> None:
         """Cancel the stored generic relative-rotation request."""
+
+        self.rotation_min_drive_budget = None
+        self.rotation_last_limit_reason = ""
+        self.rotation_redistributed_finger = None
 
         self.relative_rotation_phase = "idle"
         self.relative_rotation_target_rad = 0.0
@@ -1920,6 +1977,20 @@ class GraspController:
         center_error_limit = float(self.cfg.relative_rotation_position_error_limit_m)
         elapsed = float(now) - self.relative_rotation_started_at
         cloud_mode = self.pose_type == 6 and len(self.relative_rotation_start_fingertips) == 5
+        if cloud_mode:
+            alpha = float(self.cfg.alpha1)
+            reference_alpha = float(self.cfg.relative_rotation_alpha1_reference)
+            load_slope = float(self.cfg.pose2_rotation_alpha_gain_slope)
+            if (not np.all(np.isfinite([alpha,reference_alpha,load_slope]))
+                    or alpha < 0 or reference_alpha <= 0 or load_slope < 0):
+                self.relative_rotation_phase = "rotation_error"
+                return forces
+            # Preserve the reference profile and P/D ratio as high-ALPHA drive increases.
+            if alpha > reference_alpha:
+                with np.errstate(over="ignore",invalid="ignore"):
+                    load_gain = 1.+load_slope*float(np.divide(alpha-reference_alpha,reference_alpha))
+                    gain *= load_gain
+                    damping *= load_gain
         if (set(tip_positions) != set(self.relative_rotation_start_fingertips)
                 or any(np.shape(p) != (3,) or not np.all(np.isfinite(p)) for p in tip_positions.values())
                 or not np.all(np.isfinite([now, gain, damping, self.relative_rotation_angular_velocity,
@@ -1938,7 +2009,7 @@ class GraspController:
             self.relative_rotation_phase = "rotation_error"
             return forces
         if (not np.all(np.isfinite([self.rotation_center_error, self.rotation_center_velocity]))
-                or np.linalg.norm(self.rotation_center_error) > center_error_limit):
+                or np.linalg.norm(self.rotation_center_error[1:] if cloud_mode else self.rotation_center_error) > center_error_limit):
             self.relative_rotation_phase = "rotation_error"
             return forces
         self.relative_rotation_error_rad = self.relative_rotation_target_rad - self.relative_rotation_current_rad
@@ -2088,6 +2159,53 @@ class GraspController:
             for i, force in forces.items())
         return forces
 
+    def _prioritize_rotation_wrench(self, base, hold, rotation, points, jacobians, limits):
+        result = prioritize_hold_forces(base,hold,rotation,jacobians,limits,self.cfg.relative_rotation_force_limit)
+        if (result is None or result[2] >= 1.-1e-9 or self.relative_rotation_phase != "rotating"
+                or self.rotation_ellipse is None):
+            return result
+        axis = self.relative_rotation_axis
+        moment_vector = np.cross(points-self.grasp_position_reference,rotation).sum(axis=0)
+        moment = float(moment_vector@axis)
+        if (abs(moment) < 1e-9 or np.linalg.norm(rotation.sum(axis=0)) > 1e-8
+                or np.linalg.norm(moment_vector-moment*axis) > 1e-8):
+            return result
+        j = np.asarray(jacobians)
+        base_tau = np.einsum("nij,ni->nj",j,base+result[1])
+        if np.any(np.abs(base_tau) > limits+1e-9):
+            return result
+        spin_tau = np.einsum("nij,ni->nj",j,rotation)
+        weights = np.ones(len(points))
+        for i in range(len(points)):
+            room = 1.
+            for b,d,bound in zip(base_tau[i],spin_tau[i],limits[i]):
+                if abs(d) > 1e-12:
+                    room = min(room,(bound-b)/d if d > 0 else (-bound-b)/d)
+            weights[i] = float(np.clip(max(0.,room)**2,.05,1.))
+        if np.all(weights >= 1.-1e-9):
+            return result
+        candidate = allocate_rotation_wrench(points,self.grasp_position_reference,axis,moment,
+                                             np.zeros(3),self.cfg.relative_rotation_force_limit,weights=weights)
+        if candidate is None:
+            return result
+        candidate_moment = np.cross(points-self.grasp_position_reference,candidate[0]).sum(axis=0)
+        if (np.linalg.norm(candidate[0].sum(axis=0)) > 1e-8
+                or np.linalg.norm(candidate_moment-(candidate_moment@axis)*axis) > 1e-8):
+            return result
+        # Keep the redistributed D field dissipative under the observed FK motion.
+        if abs(self.relative_rotation_angular_velocity) > 1e-9:
+            velocities = self.rotation_fk_velocities
+            if velocities is None or self.relative_rotation_angular_velocity*moment*np.sum(candidate[0]*velocities) < -1e-12:
+                return result
+        trial = prioritize_hold_forces(base,hold,candidate[0],j,limits,self.cfg.relative_rotation_force_limit)
+        if trial is None:
+            return result
+        fraction = float(np.cross(points-self.grasp_position_reference,trial[0]).sum(axis=0)@axis)/moment
+        if fraction <= result[2]+1e-6:
+            return result
+        self.rotation_redistributed_finger = int(np.argmin(weights))+1
+        return trial[0],trial[1],float(np.clip(fraction,0.,1.)),trial[3]
+
     def _calc_relative_rotation_forces(self, tip_positions, now, qdot=None, *, base_forces=None):
         eligible = (self.pose_type == 6 and self.state == "GROPED_GRASP"
                     and set(self.use_fingers) == {1, 2, 3, 4, 5}
@@ -2097,6 +2215,9 @@ class GraspController:
         self.grasp_position_hold_active = False
         self.grasp_position_rotation_scale = 1.
         if not eligible:
+            self.grasp_yz_offset[:] = 0.
+            self.grasp_yz_offset_limited = False
+            self.grasp_yz_joint_delta[:] = 0.
             self.grasp_position_force[:] = 0.
             self.grasp_position_updated_at = None
             self.grasp_position_last_centroid = None
@@ -2108,6 +2229,9 @@ class GraspController:
         valid = self._update_grasp_position_hold(tip_positions, now)
         rotation = self._calc_relative_rotation_forces_base(tip_positions, now, qdot)
         if self.grasp_position_fault or self.relative_rotation_phase in {"rotation_error", "force_balance_error"}:
+            self.grasp_yz_offset[:] = 0.
+            self.grasp_yz_offset_limited = False
+            self.grasp_yz_joint_delta[:] = 0.
             self.rotation_center_hold_forces = self._zero_translation_forces(tip_positions)
             self.grasp_position_force[:] = 0.
             self.relative_rotation_command_moment = 0.
@@ -2120,16 +2244,6 @@ class GraspController:
             return rotation
         ids = sorted(tip_positions)
         points = np.array([tip_positions[i] for i in ids])
-        allocation = allocate_rotation_wrench(points, self.grasp_position_reference, [1., 0., 0.],
-                                             0., self.grasp_position_force, self.cfg.relative_rotation_force_limit)
-        if allocation is None:
-            self.grasp_position_status = "INVALID_ALLOCATION"
-            self.grasp_position_fault = True
-            self.grasp_position_force[:] = 0.
-            self.relative_rotation_phase = "rotation_error"
-            self.relative_rotation_command_moment = 0.
-            self.rotation_center_hold_forces = self._zero_translation_forces(tip_positions)
-            return self._zero_translation_forces(tip_positions)
         jacobians, limits = [], np.full((5, 4), self.cfg.groped_tau_limit)
         for j, finger in enumerate(ids):
             indices = np.asarray(FINGER_JOINT_INDEX[finger], dtype=int)
@@ -2137,10 +2251,26 @@ class GraspController:
             for column, index in enumerate(indices):
                 if int(index) in BASE_JOINT_TAU_LIMIT:
                     limits[j, column] = min(limits[j, column], BASE_JOINT_TAU_LIMIT[int(index)])
+        ik_hold = self._yz_position_pd_hold(np.asarray(jacobians))
+        if ik_hold is None:
+            self.grasp_position_status = "INVALID_YZ_IK"
+            self.grasp_position_fault = True
+            self.grasp_position_force[:] = 0.
+            self.grasp_yz_offset[:] = 0.
+            self.grasp_yz_offset_limited = False
+            self.grasp_yz_joint_delta[:] = 0.
+            self.relative_rotation_phase = "rotation_error"
+            self.relative_rotation_command_moment = 0.
+            self.rotation_center_hold_forces = self._zero_translation_forces(tip_positions)
+            return self._zero_translation_forces(tip_positions)
+        hold_forces, ik_scale = ik_hold
         base = np.array([(base_forces or {}).get(i, np.zeros(3)) for i in ids])
-        prioritized = prioritize_hold_forces(base, allocation[1], np.array([rotation[i] for i in ids]),
-                                            jacobians, limits, self.cfg.relative_rotation_force_limit)
+        prioritized = self._prioritize_rotation_wrench(base,hold_forces,np.array([rotation[i] for i in ids]),
+                                                      points,jacobians,limits)
         if prioritized is None:
+            self.grasp_yz_offset[:] = 0.
+            self.grasp_yz_offset_limited = False
+            self.grasp_yz_joint_delta[:] = 0.
             self.grasp_position_status = "INVALID_ALLOCATION"
             self.grasp_position_fault = True
             self.grasp_position_force[:] = 0.
@@ -2149,10 +2279,34 @@ class GraspController:
             self.rotation_center_hold_forces = self._zero_translation_forces(tip_positions)
             return self._zero_translation_forces(tip_positions)
         spin, hold, rotation_scale, hold_scale = prioritized
+        self.grasp_yz_joint_delta *= hold_scale
         self.grasp_position_rotation_scale = rotation_scale
         self.grasp_position_hold_active = True
         self.grasp_position_force = hold.sum(axis=0)
-        self.grasp_position_status = "ACTIVE" if hold_scale >= 1.-1e-9 else "LIMITED"
+        self.grasp_position_status = ("LIMITED_GRASP_BUDGET" if hold_scale < 1.-1e-9
+                                      else f"LIMITED_{self.grasp_yz_limit_reason}" if ik_scale < 1.-1e-9
+                                      else "LIMITED_POSITION_ERROR" if self.grasp_yz_offset_limited
+                                      else "ACTIVE")
+        if self.relative_rotation_phase == "rotating" and any(np.linalg.norm(f) > 1e-9 for f in rotation.values()):
+            reason = ""
+            if rotation_scale < 1.-1e-9:
+                j_array = np.asarray(jacobians)
+                tau = np.einsum("nij,ni->nj",j_array,base+hold+spin)
+                raw_spin_tau = np.einsum("nij,ni->nj",j_array,np.array([rotation[i] for i in ids]))
+                hits = np.argwhere((np.abs(tau) >= limits-1e-8) & (tau*raw_spin_tau > 1e-12))
+                if len(hits):
+                    finger_index,joint_column = hits[0]
+                    reason = f"joint_{ids[finger_index]}_{joint_column+1}"
+                else:
+                    reason = "GRASP_BUDGET" if hold_scale < 1.-1e-9 else "FORCE"
+                self.grasp_position_status += f" · ROT_LIMIT {reason}"
+            if self.rotation_min_drive_budget is None or rotation_scale <= self.rotation_min_drive_budget:
+                self.rotation_min_drive_budget = rotation_scale
+                self.rotation_last_limit_reason = reason
+        elif self.rotation_last_limit_reason:
+            self.grasp_position_status += f" · ROT_LAST_LIMIT {self.rotation_last_limit_reason}"
+        if self.rotation_redistributed_finger is not None:
+            self.grasp_position_status += f" · ROT_REDISTRIBUTED F{self.rotation_redistributed_finger}"
         self.rotation_center_hold_forces = {i:hold[j] for j,i in enumerate(ids)}
         self.relative_rotation_command_moment = float(np.sum(
             np.cross(points-self.grasp_position_reference, spin) @ self.relative_rotation_axis))

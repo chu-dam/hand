@@ -47,7 +47,7 @@ try {
     onRotationMatrix:noop,onRelativeTranslation:noop,onRelativeRotation:noop,onContinuousRotation:noop,
     onBlindDirectionToggle:noop,onNotice:noop,
   }));
-  for (const label of ["5F FK estimate","Pair angle","Fit RMS","3.00 mm","Drive scale","67%","FK angular speed","5F planar FK fit","Grasp centroid hold","Ref XYZ:","ΔX","ΔY","ΔZ","Hold command","Rotation budget: 40%","Hold active"]) assert(diagnostics.includes(label));
+  for (const label of ["5F FK estimate","Pair angle","Fit RMS","3.00 mm","Drive scale","67%","FK angular speed","5F planar FK fit","Grasp centroid hold","YZ position PD · X via regrasp","Ref XYZ:","ΔX","ΔY","ΔZ","Hold command","Hold command XYZ:","-0.160 / +0.080 / +0.000","hand local","Rotation budget","40%","Hold active"]) assert(diagnostics.includes(label));
   const brakeHtml=renderToStaticMarkup(createElement(ControlPanel, {
     handSide:"right",connected:true,ready:true,debug:{...base,pose_type:6,relative_rotation_phase:"rotation_braking"},
     handToWorldRotation:[1,0,0,0,1,0,0,0,1],onGrasp:noop,onPose:noop,onAlpha:noop,onTeaching:noop,

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Ros, Topic } from "roslib";
+import { decodeYzDiagnostics } from "./yzDiagnostics";
+import type { YzHoldDiagnostics } from "./yzDiagnostics";
 
 import {
   decodeRotationMatrix,
@@ -22,6 +24,7 @@ function topicsForHand(side: HandSide) {
   return {
     jointState: `/dg5f_s_${side}/joint_states`,
     debug: `${prefix}/debug`,
+    yzDiagnostics: `${prefix}/debug/yz_hold_diagnostics`,
     grasp: side === "right" ? `${prefix}/grasp_type` : "/grasp_type",
     pose: side === "right" ? `${prefix}/pose_type` : "/pose_type",
     alpha: `${prefix}/alpha1_cmd`,
@@ -101,6 +104,7 @@ export function useRosBridge(url: string, handSide: HandSide) {
   const [error, setError] = useState("");
   const [jointState, setJointState] = useState<JointStateMessage | null>(null);
   const [debug, setDebug] = useState<GraspDebugMessage | null>(null);
+  const [yzDiagnostics, setYzDiagnostics] = useState<YzHoldDiagnostics | null>(null);
   const [handToWorldRotation, setHandToWorldRotation] = useState<RotationMatrix3>(
     handSide === "right" ? DOWNWARD_ROTATION_MATRIX : IDENTITY_ROTATION_MATRIX,
   );
@@ -123,6 +127,7 @@ export function useRosBridge(url: string, handSide: HandSide) {
     const clearTelemetry = () => {
       setJointState(null);
       setDebug(null);
+      setYzDiagnostics(null);
       setHandToWorldRotation(
         handSide === "right" ? DOWNWARD_ROTATION_MATRIX : IDENTITY_ROTATION_MATRIX,
       );
@@ -154,6 +159,10 @@ export function useRosBridge(url: string, handSide: HandSide) {
       messageType: "dg5f_grasp_interfaces/msg/GraspDebug",
       queue_length: 1,
       reconnect_on_close: false,
+    });
+    const yzDiagnosticsTopic = new Topic<Float64MultiArrayMessage>({
+      ros, name: topics.yzDiagnostics, messageType: "std_msgs/msg/Float64MultiArray",
+      queue_length: 1, reconnect_on_close: false,
     });
     const rotationTopic = new Topic<Float64MultiArrayMessage>({
       ros,
@@ -204,6 +213,11 @@ export function useRosBridge(url: string, handSide: HandSide) {
       setDebug(message);
       setLastDebugAt(Date.now());
     };
+    const onYzDiagnostics = (message: Float64MultiArrayMessage) => {
+      if (disposed) return;
+      const snapshot = decodeYzDiagnostics(message.data, Date.now());
+      if (snapshot) setYzDiagnostics(snapshot);
+    };
     const onRotationMatrix = (message: Float64MultiArrayMessage) => {
       if (disposed) return;
       const rotation = decodeRotationMatrix(message.data);
@@ -220,6 +234,7 @@ export function useRosBridge(url: string, handSide: HandSide) {
       setError("");
       jointTopic.subscribe(onJointState);
       debugTopic.subscribe(onDebug);
+      yzDiagnosticsTopic.subscribe(onYzDiagnostics);
       rotationTopic.subscribe(onRotationMatrix);
       if (handSide === "right") {
         publishers.current.rotation?.publish({
@@ -261,6 +276,7 @@ export function useRosBridge(url: string, handSide: HandSide) {
       if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
       jointTopic.unsubscribe(onJointState);
       debugTopic.unsubscribe(onDebug);
+      yzDiagnosticsTopic.unsubscribe(onYzDiagnostics);
       rotationTopic.unsubscribe(onRotationMatrix);
       if (activeRos.current === ros) activeRos.current = null;
       publishers.current = { ...EMPTY_PUBLISHERS };
@@ -342,6 +358,7 @@ export function useRosBridge(url: string, handSide: HandSide) {
     handToWorldRotation,
     lastJointAt,
     lastDebugAt,
+    yzDiagnostics,
     lastRotationAt,
     reconnect,
     setGraspType,

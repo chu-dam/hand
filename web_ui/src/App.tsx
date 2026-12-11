@@ -208,6 +208,8 @@ export function App() {
           connected={connected}
           ready={controlsReady}
           debug={ros.debug}
+          yzDiagnostics={ros.yzDiagnostics}
+          nowMs={now}
           onGrasp={ros.setGraspType}
           onPose={ros.setPoseType}
           onAlpha={ros.setAlpha1}

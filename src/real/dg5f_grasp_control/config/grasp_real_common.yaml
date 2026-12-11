@@ -106,6 +106,7 @@ grasp_real:
     # Rotation button: 2F..5F thumb-pair UV angle; middle preferred, otherwise index.
     ellipse_rotation_kp: 0.4
     ellipse_rotation_kd: 0.05
+    pose2_rotation_alpha_gain_slope: 0.5
     # Pose 6: startup assistance for 5..<15 deg commands; controlled braking is separate.
     # 5F: detect forward FK speed for 10 ms, fade in 30 ms; retain the 1-deg cap.
     pose2_rotation_startup_min_deg: 5.0
@@ -122,6 +123,13 @@ grasp_real:
     pose2_rotation_angle_period_sec: 0.01
     pose2_rotation_hold_fade_sec: 0.15
     pose2_position_reference_settle_sec: 0.2
+    # Manual pose-6 5F: instantaneous YZ position-error PD; no X restoration.
+    pose2_yz_joint_kp: 1.2
+    pose2_yz_joint_kd: 0.05
+    pose2_yz_offset_limit_m: 0.008
+    pose2_yz_ik_damping: 0.003
+    pose2_yz_joint_tau_limit: 0.14
+    pose2_yz_joint_step_limit_deg: 10.0
     pose2_rotation_stop_speed_deg_s: 2.0
     pose2_rotation_stop_stable_sec: 0.05
     pose2_rotation_brake_timeout_sec: 0.5
@@ -131,7 +139,7 @@ grasp_real:
     # FK grasp-reference hold; this is not a measurement of the object center.
     ellipse_rotation_center_kp: 180.0
     ellipse_rotation_center_kd: 2.0
-    ellipse_rotation_center_force_limit: 2.0
+    ellipse_rotation_center_force_limit: 8.4
 
     rotation_palm_normal_x: -1.0
     rotation_palm_normal_y: 0.0

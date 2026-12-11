@@ -1596,3 +1596,13 @@ input[type="range"] { accent-color: var(--teal); }
 
 .grasp-position-hold { margin-top: 8px; padding: 8px 0; border-top: 1px solid var(--line); font-size: 11px; }
 .grasp-position-hold > small { display: block; margin: 5px 0; }
+
+.yz-torque-diagnostics { margin-top: 8px; border-top: 1px solid var(--line, #d8e3e8); padding-top: 8px; }
+.yz-torque-diagnostics summary { cursor: pointer; font-size: 11px; margin: 6px 0; }
+.yz-torque-table-scroll { max-height: 260px; overflow: auto; }
+.yz-torque-table { width: 100%; border-collapse: collapse; font-size: 10px; font-variant-numeric: tabular-nums; }
+.yz-torque-table th, .yz-torque-table td { padding: 4px; text-align: right; border-bottom: 1px solid #d8e3e8; }
+.yz-torque-table th:first-child, .yz-torque-table td:first-child { text-align: left; }
+
+.yz-torque-diagnostics > small, .yz-ring-focus > small { display: block; margin: 4px 0; }
+.yz-ring-focus { margin: 8px 0; padding: 8px; border: 1px solid #d8e3e8; border-radius: 6px; }

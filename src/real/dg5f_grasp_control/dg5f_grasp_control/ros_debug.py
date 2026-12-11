@@ -6,8 +6,8 @@ import numpy as np
 from dg5f_grasp_interfaces.msg import GraspDebug
 from geometry_msgs.msg import Point, Vector3
 
-from dg5f_grasp_control.hand_model import FINGER_COUNT, JOINT_COUNT
-from dg5f_grasp_control.kinematics import tip_position
+from dg5f_grasp_control.hand_model import FINGER_COUNT, JOINT_COUNT, FINGER_JOINT_INDEX, GRASP_TAU_SIGN
+from dg5f_grasp_control.kinematics import tip_position, tip_jacobian
 
 
 FINGER_IDS = tuple(range(1, FINGER_COUNT + 1))
@@ -264,7 +264,8 @@ def build_grasp_debug_message(
     message.grasp_position_reference = _point(controller.grasp_position_reference if controller.grasp_position_reference is not None else np.zeros(3))
     message.grasp_position_error = _vector(controller.grasp_position_error)
     message.grasp_position_force = _vector(controller.grasp_position_force)
-    message.grasp_position_rotation_scale = float(controller.grasp_position_rotation_scale)
+    message.grasp_position_rotation_scale = float(controller.rotation_min_drive_budget
+        if controller.rotation_min_drive_budget is not None else controller.grasp_position_rotation_scale)
     message.grasp_position_status = controller.grasp_position_status
     message.relative_rotation_error_rad = float(relative_rotation_error_rad)
     message.relative_rotation_angular_velocity = float(
@@ -327,3 +328,87 @@ def build_grasp_debug_message(
     message.controller_state = str(controller_state)
     message.controller_phase = str(controller_phase)
     return message
+
+
+def build_yz_hold_diagnostics_data(*, controller, output, q, qdot, now,
+                                   unclipped_efforts, commanded_efforts,
+                                   velocity_valid, joint_state_age):
+    """Standard Float64MultiArray: metadata[4], four joint arrays[20], targets[6], ring J1[4]."""
+    requested = np.zeros(JOINT_COUNT)
+    applied = np.zeros(JOINT_COUNT)
+    ring = [0., 0., 0., 0.]
+    active = output is not None and controller.pose_type == 6 and controller.grasp_position_hold_active
+    if active:
+        forces_without_hold = {i: np.asarray(f)-output.center_hold_forces.get(i, np.zeros(3))
+                               for i, f in output.total_forces.items()}
+        for finger, force in output.center_hold_forces.items():
+            indices = FINGER_JOINT_INDEX[finger]
+            requested[indices] = (tip_jacobian(q, finger, eps=controller.cfg.jacobian_eps).T
+                                  @ force)*GRASP_TAU_SIGN[indices]
+        # Counterfactual removes only YZ hold, preserving current rotation and ordinary grasp.
+        without_hold = controller.policy.calc_tau_from_total_forces(q, forces_without_hold)
+        controller_delta = output.grasp_tau-without_hold
+        final_without_hold = np.clip(np.asarray(unclipped_efforts)-controller_delta,
+                                     -controller.cfg.hand_limit, controller.cfg.hand_limit)
+        applied = np.asarray(commanded_efforts)-final_without_hold
+    if output is not None and controller.pose_type == 6:
+        ring_jacobian = tip_jacobian(q, 4, eps=controller.cfg.jacobian_eps)
+        ring_grasp = np.asarray(output.grasp_forces.get(4, np.zeros(3)))
+        ring = [float((ring_jacobian.T@ring_grasp)[0]*GRASP_TAU_SIGN[12]),
+                float(ring_jacobian[1, 0]), float(ring_jacobian[2, 0]),
+                float(controller.grasp_yz_joint_delta[12]) if active else 0.]
+    return ([float(now), float(active), float(velocity_valid), float(joint_state_age)]
+            + requested.tolist()+applied.tolist()+np.asarray(commanded_efforts).tolist()
+            + np.asarray(qdot).tolist()
+            + (controller.grasp_yz_offset[1:].tolist() if active else [0., 0.])
+            + [float(controller.cfg.pose2_yz_offset_limit_m)]
+            + [0., 0.]  # Reserved legacy velocity-target slots; position PD has no ramp.
+            + [float(active and controller.grasp_yz_offset_limited)]+ring)
+
+
+def format_yz_hold_log(data, *, status, phase, error, controller=None):
+    """One compact line; compare torque and speed at the same most-driven joint."""
+    requested = np.asarray(data[4:24])
+    applied = np.asarray(data[24:44])
+    final = np.asarray(data[44:64])
+    speeds = np.asarray(data[64:84])*180./np.pi
+    joint = int(np.argmax(np.abs(requested)))
+    final_joint = int(np.argmax(np.abs(final)))
+    speed_joint = int(np.argmax(np.abs(speeds)))
+    name = lambda index: f"joint_{index//4+1}_{index%4+1}"
+    valid_speed = bool(data[2]) and 0 <= data[3] < .1
+    speed = f"{speeds[joint]:+.2f}" if valid_speed else "Unavailable"
+    peak_speed = f"{speeds[speed_joint]:+.2f}@{name(speed_joint)}" if valid_speed else "Unavailable"
+    target = ""
+    if len(data) >= 90:
+        target = (f"pdCorrection={np.linalg.norm(data[84:86])*1000:.3f}/{data[86]*1000:.3f}mm "
+                  f"pdYZ=({data[84]*1000:+.3f},{data[85]*1000:+.3f})mm "
+                  f"clamped={int(data[89])} | ")
+    ring = ""
+    if len(data) >= 94:
+        before = final[12]-applied[12]
+        grasp = data[90]
+        effect = ("NO_YZ" if abs(applied[12]) < 1e-6 else "NO_GRASP" if abs(grasp) < 1e-6
+                  else "ADDS" if grasp*applied[12] > 0 else "OPPOSES")
+        ring = (f" | ringJ1: grasp={grasp:+.4f} yz_delta={applied[12]:+.4f}Nm {effect} "
+                f"cmd_noYZ={before:+.4f}->withYZ={final[12]:+.4f}Nm "
+                f"dqIK={np.degrees(data[93]):+.3f}deg "
+                f"qdot={f'{speeds[12]:+.2f}' if valid_speed else 'Unavailable'}deg/s "
+                f"tipYZ=({data[91]*data[93]*1000:+.3f},{data[92]*data[93]*1000:+.3f})mm")
+    rotation = ""
+    if controller is not None:
+        minimum = getattr(controller,"rotation_min_drive_budget",None)
+        budget_history = f" minBudget={100*minimum:.0f}%" if minimum is not None else ""
+        rotation = (f" | ROT alpha={controller.cfg.alpha1:.2f} "
+                    f"target={np.degrees(controller.relative_rotation_target_rad):+.2f} "
+                    f"fk={np.degrees(controller.relative_rotation_current_rad):+.2f}deg "
+                    f"rms={controller.rotation_fit_rms_m*1000:.2f}mm "
+                    f"fitDrive={controller.rotation_fit_drive_scale*100:.0f}% "
+                    f"budget={controller.grasp_position_rotation_scale*100:.0f}%{budget_history} "
+                    f"moment={controller.relative_rotation_command_moment:+.4f}Nm")
+    return (f"[YZ] phase={phase} status={status} "
+            f"eYZ=({error[1]*1000:+.2f},{error[2]*1000:+.2f})mm | {target}"
+            f"{name(joint)}: yz_alloc={requested[joint]:+.4f} "
+            f"yz_after={applied[joint]:+.4f} cmd={final[joint]:+.4f}Nm "
+            f"qdot={speed}deg/s | cmd_max={final[final_joint]:+.4f}@{name(final_joint)} "
+            f"qdot_max={peak_speed}deg/s{ring}{rotation}")

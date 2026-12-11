@@ -52,6 +52,68 @@ class EllipseRotationTest(unittest.TestCase):
         controller.ellipse_fit_requested_mean = np.mean(list(points.values()), axis=0)
         return controller._calc_relative_rotation_forces(points, sample_time if process_time is None else process_time)
 
+    def test_pose2_rotation_pd_tracks_high_alpha_with_reference_profile_unchanged(self):
+        from dg5f_grasp_control.ellipse_estimation import allocate_damped_rotation_wrench
+        for alpha in [1.,3.-1e-8,3.,3.+1e-8,6.,7.]:
+            for direction in [-1.,1.]:
+                c,points=self.controller(alpha1=alpha,relative_rotation_reference_ramp_sec=0.,
+                                         relative_rotation_force_limit=100.)
+                c.pose_type=6
+                self.assertTrue(c.prepare_relative_rotation(direction*.3,0.,ellipse=True))
+                axis=c.relative_rotation_axis
+                p=np.array(list(points.values()))
+                c.relative_rotation_angular_velocity=direction*.1
+                c.rotation_raw_angular_velocity=direction*.1
+                c.rotation_fk_velocities=direction*.1*np.cross(axis,p-p.mean(axis=0))
+                c.rotation_fit_drive_scale=1.
+                with patch.object(c,"_update_ellipse_rotation_observation",return_value=True), \
+                     patch("dg5f_grasp_control.grasp_controller.allocate_damped_rotation_wrench",wraps=allocate_damped_rotation_wrench) as allocate:
+                    c._calc_relative_rotation_forces(points,.01)
+                    scale=1.+c.cfg.pose2_rotation_alpha_gain_slope*max(0.,(alpha-3.)/3.)
+                    self.assertAlmostEqual(allocate.call_args.args[4],direction*5*.4*.3*scale)
+                    if alpha == 3.:
+                        self.assertAlmostEqual(allocate.call_args.args[4],direction*.6)
+                    if alpha == 7.:
+                        self.assertAlmostEqual(allocate.call_args.args[4],direction*1.0)
+                    self.assertAlmostEqual(allocate.call_args.args[5],-direction*5*.05*.1*scale)
+
+    def test_high_alpha_braking_keeps_scaled_d_without_rearming_p(self):
+        from dg5f_grasp_control.ellipse_estimation import allocate_damped_rotation_wrench
+        for alpha,expected_d in [(3.,.05),(7.,1./12.)]:
+            c,points=self.controller(alpha1=alpha,relative_rotation_reference_ramp_sec=0.)
+            c.pose_type=6
+            c.prepare_relative_rotation(.3,0.,ellipse=True)
+            p=np.array(list(points.values()));axis=c.relative_rotation_axis
+            c.relative_rotation_current_rad=.3
+            c.relative_rotation_angular_velocity=.1
+            c.rotation_raw_angular_velocity=.1
+            c.rotation_fk_velocities=.1*np.cross(axis,p-p.mean(axis=0))
+            c.rotation_fit_drive_scale=1.
+            with patch.object(c,"_update_ellipse_rotation_observation",return_value=True), \
+                 patch("dg5f_grasp_control.grasp_controller.allocate_damped_rotation_wrench",wraps=allocate_damped_rotation_wrench) as allocate:
+                c._calc_relative_rotation_forces(points,.01)
+                self.assertEqual(c.relative_rotation_phase,"rotation_braking")
+                self.assertEqual(allocate.call_args.args[4],0.)
+                self.assertAlmostEqual(allocate.call_args.args[5],-5*expected_d*.1)
+                c.relative_rotation_current_rad=.28
+                c._calc_relative_rotation_forces(points,.02)
+                self.assertEqual(c.relative_rotation_phase,"rotation_braking")
+                self.assertEqual(allocate.call_args.args[4],0.)
+                self.assertAlmostEqual(allocate.call_args.args[5],-5*expected_d*.1)
+
+    def test_pose2_invalid_alpha_drive_settings_fail_closed(self):
+        for settings in [dict(relative_rotation_alpha1_reference=0.),
+                         dict(relative_rotation_alpha1_reference=np.nan),
+                         dict(relative_rotation_alpha1_reference=-1.),
+                         dict(pose2_rotation_alpha_gain_slope=-1.),dict(pose2_rotation_alpha_gain_slope=np.nan)]:
+            c,points=self.controller(**settings)
+            c.pose_type=6
+            c.prepare_relative_rotation(.3,0.,ellipse=True)
+            forces=c._calc_relative_rotation_forces(points,.01)
+            self.assertEqual(c.relative_rotation_phase,"rotation_error")
+            np.testing.assert_allclose(list(forces.values()),0.)
+            self.assertFalse(c.grasp_position_hold_active)
+
     def test_fit_recovers_offset_contacts_and_tilted_plane(self):
         fit = fit_ellipse_section(np.array(list(contacts().values())))
         self.assertIsNotNone(fit)
@@ -142,7 +204,7 @@ class EllipseRotationTest(unittest.TestCase):
                 current = contacts(angle=-sign*np.deg2rad(travel))
                 self.feedback(controller, current, now)
                 self.assertAlmostEqual(controller.relative_rotation_command_moment,
-                                       sign*5*.4*np.deg2rad(expected_error_deg), places=9)
+                                       sign*5*controller.cfg.ellipse_rotation_kp*np.deg2rad(expected_error_deg), places=9)
             self.assertAlmostEqual(controller.rotation_startup_travel_rad, np.deg2rad(1), places=10)
             self.feedback(controller, contacts(angle=-sign*np.deg2rad(4.5)), .25)
             self.assertEqual(controller.relative_rotation_phase, "rotation_braking")
@@ -152,7 +214,7 @@ class EllipseRotationTest(unittest.TestCase):
             controller.prepare_relative_rotation(sign*np.deg2rad(5), .5, ellipse=True)
             self.assertEqual(controller.rotation_startup_travel_rad, 0.)
             self.feedback(controller, points, .55)
-            self.assertAlmostEqual(abs(controller.relative_rotation_command_moment), 5*.4*np.deg2rad(15), places=9)
+            self.assertAlmostEqual(abs(controller.relative_rotation_command_moment), 5*controller.cfg.ellipse_rotation_kp*np.deg2rad(15), places=9)
 
     def test_pose2_startup_scope_disable_and_invalid_settings(self):
         for degrees, reference, expected_deg in [(3,15,3),(5,0,5),(15,15,15),(20,15,20)]:
@@ -161,7 +223,7 @@ class EllipseRotationTest(unittest.TestCase):
             controller.pose_type = 6
             controller.prepare_relative_rotation(np.deg2rad(degrees), 0., ellipse=True)
             self.feedback(controller, points, .05)
-            self.assertAlmostEqual(controller.relative_rotation_command_moment, 5*.4*np.deg2rad(expected_deg), places=9)
+            self.assertAlmostEqual(controller.relative_rotation_command_moment, 5*controller.cfg.ellipse_rotation_kp*np.deg2rad(expected_deg), places=9)
         for config in [dict(pose2_rotation_startup_reference_deg=np.nan),dict(pose2_rotation_startup_fade_deg=0.),
                        dict(pose2_rotation_startup_min_deg=-1.)]:
             controller, points = self.controller(**config)
@@ -324,17 +386,21 @@ class EllipseRotationTest(unittest.TestCase):
         controller.pose_type=6
         controller.prepare_relative_rotation(.3,0.,ellipse=True)
         reference=controller.grasp_position_reference.copy()
-        shift=np.array([.001,0.,0.])
+        shift=np.array([0.,.001,0.])
         self.feedback(controller,{i:p+shift for i,p in points.items()},.05)
         last=sum(controller.rotation_center_hold_forces.values())
-        np.testing.assert_allclose(last,-180*shift,atol=1e-10)
+        self.assertGreater(np.linalg.norm(last), .01)
+        self.assertLess(controller.grasp_yz_offset @ shift, 0.)
         axis=controller.relative_rotation_axis
         skew=np.array([[0.,-axis[2],axis[1]],[axis[2],0.,-axis[0]],[-axis[1],axis[0],0.]])
         r=np.eye(3)+np.sin(.3)*skew+(1-np.cos(.3))*(skew@skew)
         goal={i:reference+r@(p-reference)+shift for i,p in points.items()}
         for now in [.1,.175,.251,2.]:
             self.feedback(controller,goal,now)
-            np.testing.assert_allclose(sum(controller.rotation_center_hold_forces.values()),last,atol=1e-10)
+            hold = sum(controller.rotation_center_hold_forces.values())
+            self.assertGreater(np.linalg.norm(hold), .01)
+            self.assertLessEqual(np.linalg.norm(hold), controller.cfg.ellipse_rotation_center_force_limit+1e-12)
+            self.assertLessEqual(np.linalg.norm(controller.grasp_yz_offset), controller.cfg.pose2_yz_offset_limit_m+1e-12)
             self.assertTrue(controller.grasp_position_hold_active)
         self.assertEqual(controller.relative_rotation_phase,"rotation_reached")
         self.assertEqual(controller.relative_rotation_command_moment,0.)
@@ -393,22 +459,22 @@ class EllipseRotationTest(unittest.TestCase):
                     self.assertIsNone(controller.rotation_startup_fade_started_at)
                 controller._calc_relative_rotation_forces(points,.02,qdot)
                 self.assertAlmostEqual(controller.rotation_startup_fade_started_at,.02)
-                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*.4*np.deg2rad(15),places=9)
+                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*controller.cfg.ellipse_rotation_kp*np.deg2rad(15),places=9)
                 controller._calc_relative_rotation_forces(points,.035,qdot)
-                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*.4*np.deg2rad(10),places=9)
+                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*controller.cfg.ellipse_rotation_kp*np.deg2rad(10),places=9)
                 controller._calc_relative_rotation_forces(points,.05,qdot)
-                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*.4*np.deg2rad(5),places=9)
+                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*controller.cfg.ellipse_rotation_kp*np.deg2rad(5),places=9)
                 # No angle integration or 1-degree travel is needed to remove the boost.
                 self.assertAlmostEqual(controller.rotation_startup_travel_rad,0.,places=10)
                 rate["value"]=-.1
                 controller._calc_relative_rotation_forces(points,.06,qdot)
-                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*.4*np.deg2rad(5),places=9)
+                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*controller.cfg.ellipse_rotation_kp*np.deg2rad(5),places=9)
                 controller.prepare_relative_rotation(sign*np.deg2rad(5),.1,ellipse=True)
                 self.assertIsNone(controller.rotation_startup_fade_started_at)
                 self.assertIsNone(controller.rotation_startup_motion_since)
                 rate["value"]=0.
                 controller._calc_relative_rotation_forces(points,.11,qdot)
-                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*.4*np.deg2rad(15),places=9)
+                self.assertAlmostEqual(abs(controller.relative_rotation_command_moment),5*controller.cfg.ellipse_rotation_kp*np.deg2rad(15),places=9)
 
     def test_pose2_startup_speed_rejects_noise_reverse_and_interrupted_motion(self):
         controller,points=self.controller(relative_rotation_reference_ramp_sec=0.,ellipse_rotation_kd=0.)
@@ -426,7 +492,7 @@ class EllipseRotationTest(unittest.TestCase):
                 rate["value"]=speed
                 controller._calc_relative_rotation_forces(points,now,qdot)
                 self.assertIsNone(controller.rotation_startup_fade_started_at)
-                self.assertAlmostEqual(controller.relative_rotation_command_moment,5*.4*np.deg2rad(15),places=9)
+                self.assertAlmostEqual(controller.relative_rotation_command_moment,5*controller.cfg.ellipse_rotation_kp*np.deg2rad(15),places=9)
 
     def test_pose2_startup_speed_invalid_settings_fail_closed(self):
         for config in [dict(pose2_rotation_startup_speed_deg_s=0.),dict(pose2_rotation_startup_detect_sec=np.nan),

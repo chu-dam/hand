@@ -8,7 +8,7 @@ from scipy.optimize import least_squares
 FINGERTIP_RADIUS_M = 0.009
 
 
-def allocate_rotation_wrench(points, center, axis, moment, hold_force, force_limit):
+def allocate_rotation_wrench(points, center, axis, moment, hold_force, force_limit, *, weights=None):
     """Minimum-norm rotation/hold forces, limited together to preserve the wrench."""
     points = np.asarray(points, dtype=float)
     center, axis, hold_force = (np.asarray(x, dtype=float) for x in (center, axis, hold_force))
@@ -18,24 +18,27 @@ def allocate_rotation_wrench(points, center, axis, moment, hold_force, force_lim
             or not np.all(np.isfinite([moment, force_limit])) or force_limit <= 0
             or np.linalg.norm(axis) <= 1e-12):
         return None
+    weights = np.ones(len(points)) if weights is None else np.asarray(weights, dtype=float)
+    if weights.shape != (len(points),) or not np.all(np.isfinite(weights)) or np.any(weights <= 0):
+        return None
     axis = axis / np.linalg.norm(axis)
-    mean = points.mean(axis=0)
+    mean = np.average(points,axis=0,weights=weights)
     radii = points - mean
-    inertia = sum(np.dot(r, r) * np.eye(3) - np.outer(r, r) for r in radii)
+    inertia = sum(w*(np.dot(r, r)*np.eye(3)-np.outer(r,r)) for w,r in zip(weights,radii))
     moments = np.column_stack((moment * axis, -np.cross(mean - center, hold_force)))
     spin = np.linalg.lstsq(inertia, moments, rcond=1e-6)[0]
     if np.allclose(inertia @ spin, moments, atol=1e-9, rtol=1e-5):
-        rotation = np.cross(spin[:, 0], radii)
-        hold = hold_force / len(points) + np.cross(spin[:, 1], radii)
+        rotation = weights[:,None]*np.cross(spin[:, 0], radii)
+        hold = weights[:,None]*(hold_force/weights.sum()+np.cross(spin[:, 1], radii))
     else:
         # Two contacts cannot control all torque axes: preserve net force and commanded-axis moment.
         tangents = np.cross(axis, radii)
-        leverage = np.sum(tangents ** 2)
+        leverage = np.sum(weights[:,None]*tangents**2)
         if leverage <= 1e-12:
             return None
-        rotation = moment / leverage * tangents
+        rotation = weights[:,None]*moment/leverage*tangents
         hold_moment = np.dot(np.cross(mean - center, hold_force), axis)
-        hold = hold_force / len(points) - hold_moment / leverage * tangents
+        hold = weights[:,None]*(hold_force/weights.sum()-hold_moment/leverage*tangents)
     peak = np.max(np.linalg.norm(rotation + hold, axis=1))
     scale = min(1., force_limit / max(peak, 1e-12))
     return rotation * scale, hold * scale
